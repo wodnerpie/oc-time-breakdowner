@@ -1,0 +1,16 @@
+.recon/
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+coverage/
+dist/
+tmp/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+!test/fixtures/**/*.json
+.env

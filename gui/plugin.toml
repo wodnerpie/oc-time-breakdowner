@@ -1,0 +1,10 @@
+id = "oc-time-breakdowner"
+name = "Time Breakdowner"
+version = "0.1.0"
+contract = "1.22"
+description = "Where your agent time goes: TTFT, model generation, shell, tools and overhead — live and across your OpenCode history"
+entry = "init.js"
+capabilities = ["server-rpc"]
+
+[[stores]]
+name = "prefs"

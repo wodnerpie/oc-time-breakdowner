@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "oc-time-breakdowner",
+  "version": "0.1.0",
+  "description": "OpenCode V2 performance analytics: where agent time goes (TTFT, model generation, shell and tool execution, overhead), reconstructed from historical sessions and live events, with a native OpenCode Desktop dashboard.",
+  "type": "module",
+  "license": "MIT",
+  "author": "wodnerpie",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wodnerpie/oc-time-breakdowner.git"
+  },
+  "homepage": "https://github.com/wodnerpie/oc-time-breakdowner#readme",
+  "bugs": {
+    "url": "https://github.com/wodnerpie/oc-time-breakdowner/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-desktop",
+    "analytics",
+    "performance",
+    "ttft",
+    "time-to-first-token",
+    "profiling",
+    "sqlite"
+  ],
+  "files": [
+    "index.ts",
+    "src",
+    "gui",
+    "scripts/install.mjs",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "sync": "bun run scripts/sync.ts",
+    "install:gui": "node scripts/install.mjs",
+    "uninstall:gui": "node scripts/install.mjs --uninstall"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
+  }
+}
