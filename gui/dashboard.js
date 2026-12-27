@@ -8,6 +8,7 @@ const comp = require("./components.js");
 const charts = require("./charts.js");
 const theme = require("./theme.js");
 const sections = require("./sections.js");
+const live = require("./live.js");
 
 const { T, card, icon, badge, emptyState, dot } = comp;
 
@@ -52,10 +53,14 @@ function layoutFor(screen) {
 
 function renderHeader(D) {
     const { env, store, s, panel } = D;
-    const ov = s.overview;
+    const ov = D.ov;
     const inflight = ov && ov.live ? (ov.live.inFlightSteps || 0) + (ov.live.inFlightTools || 0) : 0;
+    const liveActive = ov && ov.live && Array.isArray(ov.live.active) ? ov.live.active : [];
     const actions = [];
-    if (inflight > 0) actions.push(ui.badge({ key: "live", text: inflight + " live", variant: "accent", icon: "active" }));
+    if (inflight > 0 || liveActive.length > 0) {
+        const liveText = inflight > 0 ? inflight + " live" : "live";
+        actions.push(ui.badge({ key: "live", text: liveText, variant: "accent", icon: "active" }));
+    }
     if (s.loading) actions.push(ui.loader({ key: "spin" }));
     actions.push(
         ui.iconButton({
@@ -343,11 +348,17 @@ function centeredState(node) {
 }
 
 function loadingState(D) {
+    const { s, panel } = D;
+    const current = s.rangeKind === "current";
+    const title = current ? (panel ? "Loading session…" : "Loading current session…") : "Loading analytics…";
+    const message = current
+        ? "Fetching the latest time breakdown for the active session."
+        : "Reading the plugin cache and aggregating the selected range.";
     return centeredState(
         card({ key: "loading", pad: 24, gap: 10, align: "center" }, [
             ui.loader({ key: "ldr" }),
-            ui.text("Crunching your analytics…", T.h2, { textAlign: "center" }),
-            ui.text("Reading the plugin cache and aggregating the selected range.", T.muted, { textAlign: "center" }),
+            ui.text(title, T.h2, { textAlign: "center" }),
+            ui.text(message, T.muted, { textAlign: "center" }),
         ]),
     );
 }
@@ -503,7 +514,7 @@ function staleBanner(D) {
 
 function footer(D) {
     const { s, env } = D;
-    const ov = s.overview;
+    const ov = D.ov;
     const db = (ov && ov.coverage && ov.coverage.database) || {};
     const version = (s.status && s.status.version) || "";
     const left = [];
@@ -560,7 +571,7 @@ function bodyContent(D) {
         nodes.push(errorState(D));
         return nodes;
     }
-    const ov = s.overview;
+    const ov = D.ov;
     if (!ov) {
         nodes.push(loadingState(D));
         return nodes;
@@ -584,17 +595,23 @@ function bodyContent(D) {
 
 function build(view, env, store, screen, colors) {
     const s = store.state;
+    // Never draw the previous scope's snapshot after the routed session / range / filters changed:
+    // render a loading state until the overview for the new query arrives.
+    const scopeStale = !!(s.overview && !store.overviewMatchesScope());
+    const liveResult = live.applyLive(scopeStale ? null : s.overview, s.overviewReceivedAt, Date.now());
+    const ov = liveResult.overview;
     // Format every timestamp in the server's local timezone (Desktop's Date runs in UTC).
-    fmt.setTz(s.overview && typeof s.overview.tzOffsetMinutes === "number" ? s.overview.tzOffsetMinutes : 0);
+    const tzSource = s.overview || ov;
+    fmt.setTz(tzSource && typeof tzSource.tzOffsetMinutes === "number" ? tzSource.tzOffsetMinutes : 0);
     const lay = layoutFor(screen);
-    const D = { view, env, store, colors, lay, s, ov: s.overview || null, panel: screen.kind === "panel" };
+    const D = { view, env, store, colors, lay, s, ov, live: liveResult, panel: screen.kind === "panel" };
     const px = screen.kind === "panel" ? 12 : 24;
     const maxW = screen.kind === "panel" ? undefined : 1280;
 
     const headerParts = [
         renderHeader(D),
         renderRangeChips(D),
-        s.phase === "ready" && s.overview ? renderFilters(D) : null,
+        s.phase === "ready" && ov && !scopeStale ? renderFilters(D) : null,
         renderPicker(D),
     ].filter(Boolean);
 

@@ -7,8 +7,23 @@ const fmt = require("./format.js");
 const comp = require("./components.js");
 const charts = require("./charts.js");
 const theme = require("./theme.js");
+const liveView = require("./live.js");
 
 const { T, card, section, figure, figures, badge, dot, bar, kv, emptyState, icon, reliabilityBadge } = comp;
+
+function liveActive(ov) {
+    const map = {};
+    const list = ov && ov.live && Array.isArray(ov.live.active) ? ov.live.active : [];
+    for (const key of list) map[key] = true;
+    return map;
+}
+
+function firstLive(activeMap, order) {
+    for (const key of order || theme.CATEGORY_ORDER) {
+        if (activeMap[key]) return key;
+    }
+    return null;
+}
 
 const QUALITY_BADGE = {
     recorded: ["measured", "success"],
@@ -99,13 +114,19 @@ function heroCards(D) {
     const active = ov.active || {};
     const gen = ov.generation || {};
     const minW = lay.narrow ? 168 : 184;
+    const live = liveActive(ov);
+    const liveAny = !!firstLive(live);
+    const liveGlowColor = colors[firstLive(live) || "model"] || colors.model;
 
-    const shareBar = (frac, color, key) => bar(frac, color, { height: 4, key: key, track: "surface-3" });
+    const shareBar = (frac, color, key, isLive) => bar(frac, color, { height: 4, key: key, track: "surface-3", live: !!isLive });
 
     const activeStack = charts.coverageBar({
         key: "kpi-active-bar",
         height: 4,
         segments: theme.CATEGORY_ORDER.map((k) => ({ value: n((cm[k] || {}).share), color: colors[k] })),
+        live: liveAny,
+        glowColor: liveGlowColor,
+        liveHelp: "Live — active execution time is still growing",
     });
 
     const cards = [
@@ -127,7 +148,7 @@ function heroCards(D) {
             value: fmt.dur((ov.ttft && ov.ttft.effective && ov.ttft.effective.median) != null ? ov.ttft.effective.median : null),
             badge: fmt.pct(n(ttft.share)),
             sub: `median · avg ${fmt.dur((ov.ttft.effective || {}).avg)} · P90 ${fmt.dur((ov.ttft.effective || {}).p90)}`,
-            bar: shareBar(n(ttft.share), colors.ttft, "kpi-ttft-bar"),
+            bar: shareBar(n(ttft.share), colors.ttft, "kpi-ttft-bar", live.ttft),
             minW: minW,
         }),
         kpiCard(D, {
@@ -137,7 +158,7 @@ function heroCards(D) {
             value: fmt.dur((gen.effective || {}).median != null ? gen.effective.median : null),
             badge: fmt.pct(n(model.share)),
             sub: `median · ${fmt.speed(gen.speed)} effective`,
-            bar: shareBar(n(model.share), colors.model, "kpi-model-bar"),
+            bar: shareBar(n(model.share), colors.model, "kpi-model-bar", live.model),
             minW: minW,
         }),
         kpiCard(D, {
@@ -147,7 +168,7 @@ function heroCards(D) {
             value: fmt.dur((ov.shell && ov.shell.summary && ov.shell.summary.median) != null ? ov.shell.summary.median : null),
             badge: fmt.pct(n(shell.share)),
             sub: `${fmt.int(n(ov.shell && ov.shell.calls))} calls${n(ov.shell && ov.shell.errors) ? ` · ${fmt.int(ov.shell.errors)} failed` : ""}`,
-            bar: shareBar(n(shell.share), colors.shell, "kpi-shell-bar"),
+            bar: shareBar(n(shell.share), colors.shell, "kpi-shell-bar", live.shell),
             minW: minW,
         }),
         kpiCard(D, {
@@ -157,7 +178,7 @@ function heroCards(D) {
             value: fmt.dur((ov.tools && ov.tools.summary && ov.tools.summary.median) != null ? ov.tools.summary.median : null),
             badge: fmt.pct(n(tools.share)),
             sub: `${fmt.int(n(ov.tools && ov.tools.calls))} calls${n(ov.tools && ov.tools.errors) ? ` · ${fmt.int(ov.tools.errors)} failed` : ""}`,
-            bar: shareBar(n(tools.share), colors.tools, "kpi-tools-bar"),
+            bar: shareBar(n(tools.share), colors.tools, "kpi-tools-bar", live.tools),
             minW: minW,
         }),
         kpiCard(D, {
@@ -174,6 +195,8 @@ function heroCards(D) {
                     { value: n(comp.share), color: colors.compaction },
                     { value: n(over.share), color: colors.overhead },
                 ],
+                live: !!(live.compaction || live.overhead),
+                glowColor: live.compaction ? colors.compaction : colors.overhead,
             }),
             minW: minW,
         }),
@@ -218,6 +241,7 @@ function breakdownSection(D) {
     const cm = catMap(ov);
     const total = n(ov.active && ov.active.ms);
     const order = theme.CATEGORY_ORDER;
+    const live = liveActive(ov);
 
     const donut = charts.donut({
         slices: order.map((k) => ({ key: k, value: n((cm[k] || {}).wallMs), color: colors[k] })),
@@ -239,7 +263,7 @@ function breakdownSection(D) {
                     ui.text(fmt.pct(n(c.share)), { size: 12, weight: "semibold", color: "text-strong", tabular: true, noWrap: true }),
                     ui.text(fmt.dur(n(c.wallMs)), { size: 11, color: "text-weak", tabular: true, noWrap: true, w: 72, textAlign: "end" }),
                 ]),
-                bar(n(c.share), colors[k], { height: 4, key: "b-" + k }),
+                bar(n(c.share), colors[k], { height: 4, key: "b-" + k, live: !!live[k] }),
                 ui.text(breakdownDetail(D, k, c), T.caption, { noWrap: true, truncate: true }),
             ]);
         }),
@@ -993,7 +1017,10 @@ function sessionDetail(D) {
         ];
     }
     const tl = detail.timeline || { session: null, total: 0, steps: [] };
-    const ov = detail.overview;
+    const detailLive = liveView.applyLive(detail.overview, detail.receivedAt, Date.now());
+    const ov = detailLive.overview;
+    const liveMap = liveActive(ov);
+    const liveAny = !!firstLive(liveMap);
     const sess = tl.session || {};
     const steps = arr(tl.steps);
     const headerCard = ui.col(
@@ -1047,6 +1074,8 @@ function sessionDetail(D) {
                     key: "d-stack",
                     height: 4,
                     segments: theme.CATEGORY_ORDER.map((k) => ({ value: n(((catMap(ov))[k] || {}).share), color: colors[k] })),
+                    live: liveAny,
+                    glowColor: colors[firstLive(liveMap) || "model"] || colors.model,
                 }),
             }),
             kpiCard(D, {
@@ -1057,7 +1086,7 @@ function sessionDetail(D) {
                 badge: fmt.pct(n(((catMap(ov)).ttft || {}).share)),
                 sub: `avg ${fmt.dur((ov.ttft.effective || {}).avg)} · P90 ${fmt.dur((ov.ttft.effective || {}).p90)}`,
                 minW: lay.narrow ? 150 : 172,
-                bar: bar(n(((catMap(ov)).ttft || {}).share), colors.ttft, { height: 4, key: "d-ttft-bar" }),
+                bar: bar(n(((catMap(ov)).ttft || {}).share), colors.ttft, { height: 4, key: "d-ttft-bar", live: !!liveMap.ttft }),
             }),
             kpiCard(D, {
                 key: "d-gen",
@@ -1067,7 +1096,7 @@ function sessionDetail(D) {
                 badge: fmt.pct(n(((catMap(ov)).model || {}).share)),
                 sub: `effective · median step ${fmt.dur((ov.generation.effective || {}).median)}`,
                 minW: lay.narrow ? 150 : 172,
-                bar: bar(n(((catMap(ov)).model || {}).share), colors.model, { height: 4, key: "d-gen-bar" }),
+                bar: bar(n(((catMap(ov)).model || {}).share), colors.model, { height: 4, key: "d-gen-bar", live: !!liveMap.model }),
             }),
             kpiCard(D, {
                 key: "d-tools",
@@ -1084,6 +1113,8 @@ function sessionDetail(D) {
                         { value: n(((catMap(ov)).shell || {}).share), color: colors.shell },
                         { value: n(((catMap(ov)).tools || {}).share), color: colors.tools },
                     ],
+                    live: !!(liveMap.shell || liveMap.tools),
+                    glowColor: liveMap.shell ? colors.shell : colors.tools,
                 }),
             }),
             kpiCard(D, {
@@ -1101,6 +1132,8 @@ function sessionDetail(D) {
                         { value: n(((catMap(ov)).compaction || {}).share), color: colors.compaction },
                         { value: n(((catMap(ov)).overhead || {}).share), color: colors.overhead },
                     ],
+                    live: !!(liveMap.compaction || liveMap.overhead),
+                    glowColor: liveMap.compaction ? colors.compaction : colors.overhead,
                 }),
             }),
         ]));

@@ -14,6 +14,8 @@ import {
   type QuerySpec,
 } from "../core/aggregate.ts"
 import { SHELL_TOOL_NAMES, SUBAGENT_TOOL_NAMES } from "../core/extract.ts"
+import { buildDbLiveSnapshot, computeLiveState, type CollectorLiveSnapshot, type DbLiveSnapshot } from "../core/live.ts"
+import type { SessionBundle } from "../core/types.ts"
 import { SourceReader, defaultDbPath, type SourceStatus } from "./source.ts"
 import { CacheStore, defaultCacheDir } from "./store.ts"
 
@@ -47,6 +49,7 @@ export class Engine {
   readonly recentWindowMs: number
   private data: Dataset | null = null
   private optionsCache: OverviewResult["options"] | null = null
+  private liveDbCache: DbLiveSnapshot | null = null
   private syncing: Promise<SyncResult> | null = null
   private lastSync: SyncResult | null = null
   private lastFullSyncAt: number | null = null
@@ -152,14 +155,17 @@ export class Engine {
       this.cache.setMeta("lastSyncStartedAt", startedAt)
       this.progress = { running: true, done: 0, total: dirty.length, startedAt }
       let lastProgress = 0
+      const applied: SessionBundle[] = []
       for (const session of dirty) {
         try {
           const bundle = this.source.readSessionBundle(session)
           if (bundle) {
             result.liveFieldsFilled += this.cache.applyLiveOverlay(bundle)
             this.cache.replaceSession(bundle, Date.now())
+            applied.push(bundle)
           } else {
             this.cache.upsertSessionRow(session, Date.now())
+            applied.push({ session, steps: [], tools: [], compactions: [], shells: [], turns: [], warnings: [] })
           }
           result.extracted++
         } catch (error) {
@@ -186,7 +192,13 @@ export class Engine {
       this.cache.setMeta("stateRows", status.eventRows ?? 0)
       this.cache.setMeta("opencodeVersion", status.opencodeVersion ?? "")
 
-      if (result.extracted > 0 || result.removed > 0 || !this.data) this.reload()
+      if (result.extracted > 0 || result.removed > 0 || !this.data) {
+        // Full rebuilds (cold start / explicit resync) reload everything from the cache.
+        // Incremental syncs update the in-memory dataset in place from the bundles just
+        // extracted: reloading all rows from SQLite would cost far more than the sync itself.
+        if (!this.data || full) this.reload()
+        else this.applyDatasetChanges(applied, orphanIds)
+      }
       result.ok = true
       result.mode = result.extracted > 0 || result.removed > 0 || result.failed > 0 ? (full ? "full" : "incremental") : "noop"
       result.durationMs = Date.now() - startedAt
@@ -205,11 +217,68 @@ export class Engine {
   reload() {
     this.data = this.cache.loadDataset()
     this.optionsCache = buildOptions(this.data)
+    this.liveDbCache = buildDbLiveSnapshot(this.data)
+  }
+
+  /** Update the in-memory dataset for a few incrementally synced sessions without a full SQLite reload. */
+  private applyDatasetChanges(applied: SessionBundle[], removedIds: string[]) {
+    if (!this.data) {
+      this.reload()
+      return
+    }
+    const touched = new Set<string>(removedIds)
+    for (const bundle of applied) touched.add(bundle.session.id)
+    if (touched.size === 0) return
+    const data = this.data
+    const keepSession = <T extends { sessionId: string }>(rows: T[]): T[] => {
+      let dirty = false
+      for (const row of rows) {
+        if (touched.has(row.sessionId)) {
+          dirty = true
+          break
+        }
+      }
+      return dirty ? rows.filter((row) => !touched.has(row.sessionId)) : rows
+    }
+    const hadSessions = data.sessions.some((s) => touched.has(s.id))
+    const nextSessions = [...(hadSessions ? data.sessions.filter((s) => !touched.has(s.id)) : data.sessions)]
+    const nextSteps = [...keepSession(data.steps)]
+    const nextTools = [...keepSession(data.tools)]
+    const nextCompactions = [...keepSession(data.compactions)]
+    const nextShells = [...keepSession(data.shells)]
+    const nextTurns = [...keepSession(data.turns)]
+    for (const bundle of applied) {
+      nextSessions.push(bundle.session)
+      nextSteps.push(...bundle.steps)
+      nextTools.push(...bundle.tools)
+      nextCompactions.push(...bundle.compactions)
+      nextShells.push(...bundle.shells)
+      nextTurns.push(...bundle.turns)
+    }
+    data.sessions = nextSessions
+    data.steps = nextSteps
+    data.tools = nextTools
+    data.compactions = nextCompactions
+    data.shells = nextShells
+    data.turns = nextTurns
+    this.optionsCache = buildOptions(data)
+    this.liveDbCache = buildDbLiveSnapshot(data)
   }
 
   dataset(): Dataset {
     if (!this.data) this.reload()
     return this.data!
+  }
+
+  liveDb(): DbLiveSnapshot {
+    if (!this.liveDbCache) this.reload()
+    return this.liveDbCache!
+  }
+
+  /** Fast live state (open categories + extrapolation tail) from the dataset snapshot + collector events. */
+  liveState(collectorState: CollectorLiveSnapshot, query: QuerySpec, now: number = Date.now()): { now: number; live: OverviewResult["live"] } {
+    this.dataset()
+    return { now, live: computeLiveState(this.liveDb(), collectorState, query, now) }
   }
 
   options(): OverviewResult["options"] {

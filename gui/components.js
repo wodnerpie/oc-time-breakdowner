@@ -94,15 +94,79 @@ function dot(color, size) {
     return ui.box({ key: "dot", w: s, h: s, radius: s / 2, fill: color, shrink: false });
 }
 
-/** Thin proportion bar (track + fill). value is a 0..1 fraction. */
+function parseHexColor(color) {
+    if (typeof color !== "string") return null;
+    const m = /^#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/.exec(color.trim());
+    if (!m) return null;
+    return {
+        r: parseInt(m[1].slice(0, 2), 16),
+        g: parseInt(m[1].slice(2, 4), 16),
+        b: parseInt(m[1].slice(4, 6), 16),
+    };
+}
+
+function hexWithAlpha(rgb, alpha) {
+    const h = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+    const a = Math.round(Math.max(0, Math.min(1, alpha)) * 255);
+    return "#" + h(rgb.r) + h(rgb.g) + h(rgb.b) + h(a);
+}
+
+function mixWithWhite(rgb, t) {
+    return { r: rgb.r + (255 - rgb.r) * t, g: rgb.g + (255 - rgb.g) * t, b: rgb.b + (255 - rgb.b) * t };
+}
+
+/** Glow gradient stops for a moving sheen, derived from the category color when it is a hex literal. */
+function sheenGradient(color) {
+    const rgb = parseHexColor(color);
+    if (!rgb) {
+        return [ui.hex("#FFFFFF00"), ui.hex("#FFFFFF38"), ui.hex("#FFFFFFD0"), ui.hex("#FFFFFF38"), ui.hex("#FFFFFF00")];
+    }
+    const soft = ui.hex(hexWithAlpha(mixWithWhite(rgb, 0.35), 0.38));
+    const bright = ui.hex(hexWithAlpha(mixWithWhite(rgb, 0.72), 0.94));
+    return [ui.hex(hexWithAlpha(rgb, 0)), soft, bright, soft, ui.hex(hexWithAlpha(rgb, 0))];
+}
+
+/**
+ * A bright sheen that loops left-to-right across its parent bar (GPU-driven loop, no JS per frame).
+ * The parent must clip (`clip: true`) so the band is only visible inside the bar.
+ */
+function glowLayer(color, height, opts) {
+    const bandPct = 30;
+    const dx = Math.round((100 / bandPct) * 1000) / 1000; // band widths needed to cross the track
+    const period = (opts && opts.period) || 1.7;
+    return ui.box({
+        key: (opts && opts.key) || "glow",
+        pin: { left: 0, top: 0, bottom: 0 },
+        w: bandPct + "%",
+        gradient: sheenGradient(color),
+        angle: 90,
+        loop: "slide:" + period + ":" + dx + ":0:essential",
+        raise: true,
+    });
+}
+
+/** Thin proportion bar (track + fill). value is a 0..1 fraction. opts.live adds a moving glow. */
 function bar(value, color, opts) {
     const height = (opts && opts.height) || 4;
     const frac = Math.max(0, Math.min(1, value || 0));
     const width = frac <= 0 ? 0 : Math.max(2, Math.round(frac * 1000) / 10);
     const track = (opts && opts.track) || "surface-3";
-    return ui.row({ key: (opts && opts.key) || "bar", w: "full", h: height, radius: height / 2, fill: track, clip: true, gap: 0 }, [
-        width > 0 ? ui.box({ key: "fill", h: height, w: width + "%", fill: color, radius: height / 2 }) : null,
-    ].filter(Boolean));
+    const live = !!(opts && opts.live);
+    const fillProps = { key: "fill", h: height, w: width + "%", fill: color, radius: height / 2 };
+    const trackProps = {
+        key: (opts && opts.key) || "bar",
+        w: "full",
+        h: height,
+        radius: height / 2,
+        fill: track,
+        clip: true,
+        gap: 0,
+    };
+    if (live) trackProps.help = opts.liveHelp || "Live — this share is updating in real time";
+    const children = [];
+    if (width > 0) children.push(ui.box(fillProps));
+    if (live) children.push(glowLayer(color, height, { key: "glow" }));
+    return ui.row(trackProps, children);
 }
 
 function kv(label, value, opts) {
@@ -138,4 +202,21 @@ function reliabilityBadge(rel) {
     return badge("n/a", "neutral");
 }
 
-module.exports = { CARD, T, card, icon, section, figure, figures, badge, dot, bar, kv, emptyState, dotLabel, reliabilityBadge, fmt };
+module.exports = {
+    CARD,
+    T,
+    card,
+    icon,
+    section,
+    figure,
+    figures,
+    badge,
+    dot,
+    bar,
+    glowLayer,
+    kv,
+    emptyState,
+    dotLabel,
+    reliabilityBadge,
+    fmt,
+};

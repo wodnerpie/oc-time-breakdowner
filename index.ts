@@ -4,7 +4,8 @@
  * Installing this package gives OpenCode:
  *  - a read-only analytics cache of the local session database (incremental),
  *  - a live-event collector that fills timing gaps the database omits,
- *  - five RPC methods the Desktop dashboard calls through Server.RpcAsync,
+ *  - six RPC methods the Desktop dashboard calls through Server.RpcAsync (including the
+ *    lightweight live-state refresh used for real-time updates),
  *  - and a ./gui-experimental Psychoscript dashboard that Desktop adopts.
  *
  * OpenCode activates config plugins once per Location (workspace). Every

@@ -95,7 +95,7 @@ Your OpenCode data is untouched — the plugin never modified it.
 | **Models** | Full model × effort comparison table and a breakdown by provider / agent / project / effort. |
 | **Sessions** | Ranked sessions — click a row for the session drill-down: its KPIs, a stacked breakdown and its step timeline (newest first) with TTFT, generation, speed, tokens, tools, total and status per step. |
 | **Reliability** | Timing coverage (measured / approximated / unavailable), clamped completions, notes for the current view, step reconstruction sources, database and cache details, *Rebuild history* and *Refresh view*, and a short methodology summary. |
-| **Live badge** | Shows how many steps/tools are in flight right now. The dashboard refreshes itself (debounced) when steps end, executions settle, compactions finish or sessions are created — only while it is visible. |
+| **Live badge** | Shows how many steps/tools are in flight right now. While live work exists, the dashboard ticks in real time: the category bar for whatever is running now (TTFT, generation, shell, tools, compaction or overhead) shows a glow moving left to right as its share grows, across the Current session or every session in the selected range. Milestone events patch the live state immediately; history totals refresh on boundaries. Switching the open session clears the previous session's snapshot at once and shows **Loading…** until the new breakdown arrives. |
 
 > **Tip:** Building the dashboard for the first time? Open the **Reliability** tab to see exactly how much of the selected view is measured versus reconstructed for your OpenCode version.
 
@@ -142,7 +142,7 @@ See [docs/compatibility.md](docs/compatibility.md) for the tested matrix and [do
 
 ```sh
 bun install
-bun test            # 87 unit/integration tests (intervals, stats, extraction, aggregation, engine + RPC, GUI formatting)
+bun test            # unit/integration tests (intervals, stats, extraction, aggregation, engine + RPC, live state, store, GUI formatting/rendering)
 bun run typecheck   # tsc --noEmit
 bun run sync        # developer CLI: incremental sync + printed report against your local OpenCode DB
 ```

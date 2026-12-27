@@ -88,8 +88,11 @@ export function intersect(a: readonly Interval[], b: readonly Interval[]): Inter
 
 /** Subtract `b` from `a`; both may be unsorted, result is disjoint and sorted. */
 export function subtract(a: readonly Interval[], b: readonly Interval[]): Interval[] {
-  const left = merge(a)
-  const right = merge(b)
+  return subtractDisjoint(merge(a), merge(b))
+}
+
+/** Subtract `b` from `a` when both are already merged (disjoint and sorted). */
+export function subtractDisjoint(left: readonly Interval[], right: readonly Interval[]): Interval[] {
   const out: Interval[] = []
   let j = 0
   for (const interval of left) {
@@ -162,7 +165,7 @@ export function attribute(windows: readonly Interval[], categories: readonly Cat
       tagTotals[tag] = length
       total += length
       attributed.push({ key: category.key, tag, intervals: covered })
-      remaining = subtract(remaining, covered)
+      remaining = subtractDisjoint(remaining, covered)
     }
     wall[category.key] = { total, byTag: tagTotals }
     if (remaining.length === 0) {

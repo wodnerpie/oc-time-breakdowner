@@ -103,7 +103,7 @@ describe("engine + cache + RPC over a synthetic OpenCode database", () => {
 
   test("RPC definition exposes the dashboard methods", () => {
     expect(rpcDefinition.id).toBe("oc-time-breakdowner")
-    expect(Object.keys(rpcDefinition.methods).sort()).toEqual(["findSessions", "overview", "status", "sync", "timeline"])
+    expect(Object.keys(rpcDefinition.methods).sort()).toEqual(["findSessions", "live", "overview", "status", "sync", "timeline"])
     expect(PLUGIN_VERSION).toBe("0.1.0")
   })
 
@@ -268,6 +268,22 @@ describe("engine + cache + RPC over a synthetic OpenCode database", () => {
     expect(sessionOnly.active.ms).toBe(42_000)
   })
 
+  test("live handler reports collector-observed work immediately without a DB sync", async () => {
+    const started = Date.now() - 1_500
+    collector.handle({
+      type: "session.step.started",
+      created: started,
+      data: { sessionID: "ses_root", assistantMessageID: "m-live", agent: "build", model: { providerID: "prov", id: "model-a" }, started },
+    })
+    const res = await handlers.live({ range: { kind: "current", sessionId: "ses_root" }, filters: {} })
+    expect(hasUndefined(res)).toBe(false)
+    expect(JSON.parse(JSON.stringify(res))).toEqual(res as any)
+    expect(res.live.inFlightSteps).toBe(1)
+    expect(res.live.active).toEqual(["ttft"])
+    expect(res.live.tail.caps.ttft).toBe(started + 15 * 60_000)
+    expect(res.live.tail.at).toBe(res.now)
+  })
+
   test("resync restores a removed session and drops orphans", async () => {
     // Delete the first session from the source; force sync should remove it from the cache.
     const db = new Database(dbPath)
@@ -297,5 +313,44 @@ describe("engine + cache + RPC over a synthetic OpenCode database", () => {
     expect(hasUndefined(st)).toBe(false)
     eng.close()
     fs.rmSync(otherDir, { recursive: true, force: true })
+  })
+})
+
+describe("incremental in-memory dataset updates", () => {
+  test("a new session picked up by an incremental sync appears without a full reload", async () => {
+    const dir = tmpDir()
+    const dbPath = path.join(dir, "opencode.db")
+    createOpencodeDb(dbPath, [rootSessionSpec()])
+    const eng = new Engine({ dbPath, cacheDir: path.join(dir, "cache") })
+    const first = await eng.ensureSynced({ force: true })
+    expect(first.full).toBe(true)
+    expect(eng.dataset().sessions.map((s) => s.id)).toEqual(["ses_root"])
+
+    const db = new Database(dbPath)
+    const spec = secondSessionSpec()
+    db.prepare(
+      `INSERT INTO session_v2 (id, parent_id, project_id, directory, title, agent, model, version, time_created, time_updated, time_archived)
+       VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+    ).run(spec.session.id, spec.session.projectId, spec.session.directory, spec.session.title, spec.session.agent, spec.session.model, spec.session.version, spec.session.timeCreated, spec.session.timeUpdated)
+    const insM = db.prepare("INSERT INTO session_message (id, session_id, seq, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    for (const m of spec.messages) insM.run(m.id, spec.session.id, m.seq, m.type, m.created, m.updated ?? m.created, JSON.stringify(m.data))
+    db.close()
+
+    const next = await eng.ensureSynced({ maxAgeMs: 0, extraDirty: [spec.session.id] })
+    expect(next.ok).toBe(true)
+    expect(next.full).toBe(false)
+    expect(next.extracted).toBe(1)
+    expect(eng.dataset().sessions.map((s) => s.id).sort()).toEqual(["ses_root", "ses_second"])
+    expect(eng.dataset().steps.some((s) => s.sessionId === "ses_second")).toBe(true)
+    const ov = eng.overview({ range: { kind: "all" } })
+    expect(ov.sessions.map((s) => s.id).sort()).toEqual(["ses_root", "ses_second"])
+    const live = eng.liveState({ sessions: [], steps: [], tools: [], shells: [], compactions: [] }, { range: { kind: "all" } })
+    expect(live.live.active).toEqual([])
+    eng.close()
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // Windows can hold the SQLite handle briefly after close.
+    }
   })
 })

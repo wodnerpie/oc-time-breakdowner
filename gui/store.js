@@ -6,18 +6,47 @@
 // render: results land in `state`, then the signal bumps for a redraw.
 
 const fmt = require("./format.js");
+const live = require("./live.js");
 
 const RPC_ID = "oc-time-breakdowner";
 const DIALOG_ID = "dashboard";
 const CONFIG = {
-    refreshDebounceSec: 1.4,
+    refreshDebounceSec: 0.25,
+    historyRefreshSec: 0.8,
+    liveDebounceSec: 0.12,
     followUpRefreshSec: 2.2,
     retryUnavailableSec: 4,
     syncPollSec: 0.45,
     statusRetrySec: 1.5,
     staleMs: 2500,
     pickerDebounceSec: 0.22,
+    liveTickSec: 0.25,
+    liveSafetyRefreshSec: 20,
 };
+
+function isHistoryEvent(type) {
+    switch (type) {
+        case "session.execution.started":
+        case "session.execution.succeeded":
+        case "session.execution.failed":
+        case "session.execution.interrupted":
+        case "session.step.ended":
+        case "session.step.failed":
+        case "session.tool.success":
+        case "session.tool.failed":
+        case "session.shell.started":
+        case "session.shell.ended":
+        case "session.compaction.started":
+        case "session.compaction.ended":
+        case "session.compaction.failed":
+        case "session.created":
+        case "session.deleted":
+        case "session.idle":
+            return true;
+        default:
+            return false;
+    }
+}
 
 function makeTimer() {
     let handle = null;
@@ -62,9 +91,14 @@ function createStore(env, ctx) {
         status: null,
         source: null,
         overview: null,
+        overviewKey: "",
+        overviewReceivedAt: 0,
         loading: false,
         lastLoadedAt: 0,
+        lastOverviewMs: 0,
         liveAt: 0,
+        hiddenDirty: false,
+        liveRpcUnsupported: false,
         rangeKind: okRange.includes(saved.rangeKind) ? saved.rangeKind : "last7d",
         sessionId: typeof saved.sessionId === "string" && saved.sessionId ? saved.sessionId : null,
         sessionTitle: "",
@@ -84,7 +118,7 @@ function createStore(env, ctx) {
         pickerQuery: "",
         pickerResults: null,
         pickerLoading: false,
-        detail: null, // { id, loading, error, overview, timeline }
+        detail: null, // { id, loading, error, overview, receivedAt, timeline }
         resyncing: false,
         autoExpanded: false,
         now: Date.now(),
@@ -114,6 +148,13 @@ function createStore(env, ctx) {
     const pollT = makeTimer();
     const debounceT = makeTimer();
     const pickerT = makeTimer();
+    const liveT = makeTimer();
+    const historyT = makeTimer();
+    const liveDebounceT = makeTimer();
+    let liveRefreshInFlight = false;
+    let liveRefreshDirty = false;
+    let historyTimerLastRun = 0;
+    let inflightKey = "";
 
     function bump() {
         rev++;
@@ -220,9 +261,67 @@ function createStore(env, ctx) {
         return { range, filters: buildFilters() };
     }
 
+    function queryKey(query) {
+        return JSON.stringify(query);
+    }
+
+    function overviewMatchesScope() {
+        if (!state.overview) return false;
+        return state.overviewKey === queryKey(buildQuery());
+    }
+
     function hasActiveFilters() {
         const f = state.filters;
         return !!(f.models || f.providers || f.efforts !== "" || f.projects || f.agents);
+    }
+
+    // ---- Live ticker ----------------------------------------------------------------------------
+    // Between overview refreshes the dashboard extrapolates open intervals locally (gui/live.js)
+    // and re-renders a few times per second so shares and bars grow in real time. The moving glow
+    // itself is a GPU loop on the bar, so it stays smooth even with sparse ticks.
+
+    function hasGrowingLive(localNow) {
+        const views = [];
+        if (state.overview) views.push([state.overview, state.overviewReceivedAt]);
+        if (state.detail && state.detail.overview) views.push([state.detail.overview, state.detail.receivedAt]);
+        for (const [ov, receivedAt] of views) {
+            const info = live.liveState(ov, receivedAt, localNow);
+            if (info.growing) return true;
+        }
+        return false;
+    }
+
+    function stopLiveTicker() {
+        liveT.cancel();
+    }
+
+    function scheduleLiveTick() {
+        liveT.cancel();
+        if (disposed || !isVisible()) return;
+        if (!hasGrowingLive(Date.now())) return;
+        liveT.schedule(CONFIG.liveTickSec, liveTick);
+    }
+
+    function liveTick() {
+        if (disposed || !isVisible()) return;
+        const nowLocal = Date.now();
+        if (!hasGrowingLive(nowLocal)) {
+            // One last redraw at the cap end, then let the window go idle.
+            bump();
+            return;
+        }
+        bump();
+        // Rolling ranges slowly lose their old left edge; re-anchor occasionally. Fixed ranges
+        // only change when an event arrives, so no periodic full aggregation is needed.
+        let rollingLive = false;
+        for (const ov of [state.overview, state.detail && state.detail.overview]) {
+            const tail = ov && ov.live && ov.live.tail;
+            if (tail && tail.rolling) rollingLive = true;
+        }
+        if (rollingLive && state.lastLoadedAt && nowLocal - state.lastLoadedAt >= CONFIG.liveSafetyRefreshSec * 1000) {
+            scheduleHistoryRefresh();
+        }
+        scheduleLiveTick();
     }
 
     // ---- Loading --------------------------------------------------------------------------------
@@ -235,12 +334,115 @@ function createStore(env, ctx) {
         return text.length > 400 ? text.slice(0, 400) + "…" : text;
     }
 
+    function clearOverviewForScopeChange() {
+        stopLiveTicker();
+        historyT.cancel();
+        liveDebounceT.cancel();
+        state.overview = null;
+        state.overviewKey = "";
+        state.overviewReceivedAt = 0;
+        state.banner = "";
+        state.error = "";
+        if (state.phase !== "syncing") state.phase = "loading";
+    }
+
+    function applyLivePatchTo(target, receivedAtKey, payload) {
+        const ov = target.overview;
+        if (!ov || !payload || !payload.live) return false;
+        const oldNow = typeof ov.now === "number" ? ov.now : Date.now();
+        const newNow = typeof payload.now === "number" ? payload.now : Date.now();
+        const receivedAt = target[receivedAtKey];
+        // Fold the extrapolated values up to the server time of this live answer, then re-anchor
+        // the tail so the next ticks continue seamlessly from the new live state.
+        const localAtServerNow = receivedAt > 0 ? receivedAt + Math.max(0, newNow - oldNow) : Date.now();
+        const folded = live.applyLive(ov, receivedAt, localAtServerNow);
+        const base = folded.overview || ov;
+        target.overview = { ...base, now: newNow, live: payload.live };
+        target[receivedAtKey] = Date.now();
+        return true;
+    }
+
+    async function runLiveRefresh() {
+        if (disposed || !isVisible()) return;
+        if (state.phase !== "ready" || !state.overview || state.liveRpcUnsupported) return;
+        if (liveRefreshInFlight) {
+            liveRefreshDirty = true;
+            return;
+        }
+        const query = buildQuery();
+        const key = queryKey(query);
+        const detail =
+            state.tab === "sessions" && state.detail && !state.detail.loading && state.detail.overview ? state.detail : null;
+        const detailQuery = detail ? { range: { kind: "session", sessionId: detail.id }, filters: { includeSubagents: false } } : null;
+        liveRefreshInFlight = true;
+        liveRefreshDirty = false;
+        const [res, dres] = await Promise.all([
+            rpc("live", query),
+            detailQuery ? rpc("live", detailQuery) : Promise.resolve(null),
+        ]);
+        liveRefreshInFlight = false;
+        if (disposed) return;
+        let changed = false;
+        if (res && res.ok && res.data && res.data.live && state.overview && state.overviewKey === key) {
+            changed = applyLivePatchTo(state, "overviewReceivedAt", res.data) || changed;
+        } else if (res && !res.ok && state.overview) {
+            // The `live` method may be missing (older server plugin) or the connection briefly down:
+            // fall back to debounced full overview refreshes and retry again after the next overview.
+            state.liveRpcUnsupported = true;
+            scheduleHistoryRefresh();
+        }
+        if (dres && dres.ok && dres.data && dres.data.live && state.detail === detail && detail.overview) {
+            changed = applyLivePatchTo(detail, "receivedAt", dres.data) || changed;
+        }
+        if (changed) {
+            scheduleLiveTick();
+            bump();
+        }
+        if (liveRefreshDirty) runLiveRefresh();
+    }
+
+    function scheduleLiveRefresh(delaySec) {
+        if (state.liveRpcUnsupported) return;
+        if (liveDebounceT.pending) return;
+        liveDebounceT.schedule(delaySec, runLiveRefresh);
+    }
+
+    function runHistoryRefresh() {
+        if (disposed || !isVisible()) return;
+        if (state.phase === "syncing" || state.phase === "unavailable" || state.phase === "error") return;
+        if (state.phase !== "ready" && state.phase !== "loading") return;
+        if (state.loading) {
+            historyT.schedule(0.35, runHistoryRefresh);
+            return;
+        }
+        const now = Date.now();
+        // Large histories make a full aggregation expensive (especially All time): throttle
+        // history refreshes based on how long the last overview actually took.
+        const minGap = Math.max(900, Math.min(8000, (state.lastOverviewMs || 0) * 3));
+        const wait = historyTimerLastRun + minGap - now;
+        if (wait > 0) {
+            historyT.schedule(wait / 1000, runHistoryRefresh);
+            return;
+        }
+        historyTimerLastRun = now;
+        loadOverview({ noAutoExpand: true });
+        if (state.tab === "sessions" && state.detail && !state.detail.loading) refreshDetail();
+    }
+
+    function scheduleHistoryRefresh() {
+        if (historyT.pending) return;
+        historyT.schedule(CONFIG.historyRefreshSec, runHistoryRefresh);
+    }
+
     function scheduleSoftRefresh(delaySec) {
         if (debounceT.pending) return;
         debounceT.schedule(delaySec, () => {
             if (disposed || !isVisible()) return;
             if (state.phase === "syncing" || state.phase === "unavailable" || state.phase === "error") return;
-            if (state.rangeKind === "current" || state.overview) loadOverview({ noAutoExpand: true });
+            if (state.phase === "ready" || state.phase === "loading") {
+                loadOverview({ noAutoExpand: true });
+                if (state.tab === "sessions" && state.detail && !state.detail.loading) refreshDetail();
+            }
         });
     }
 
@@ -248,14 +450,28 @@ function createStore(env, ctx) {
         const options = opts || {};
         const seq = ++requestSeq;
         const query = buildQuery();
+        const key = queryKey(query);
+        const sameScope = !!state.overview && state.overviewKey === key;
+        if (!sameScope) {
+            // A different session / range / filter set: never leave the previous snapshot on
+            // screen while the new query loads.
+            stopLiveTicker();
+            liveDebounceT.cancel();
+            historyT.cancel();
+            if (state.overview) clearOverviewForScopeChange();
+        }
         state.loading = true;
-        if (!state.overview) state.phase = "loading";
+        if (!state.overview && state.phase !== "syncing") state.phase = "loading";
+        inflightKey = key;
         bump();
+        const startedAt = Date.now();
         const res = await rpc("overview", query);
         if (disposed || seq !== requestSeq) return;
+        inflightKey = "";
         state.loading = false;
         state.now = Date.now();
         if (res.ok && res.data) {
+            state.lastOverviewMs = Math.max(0, Date.now() - startedAt);
             const data = res.data;
             // A fresh install with the default 7-day range: if that window is empty but history
             // exists, widen once so the first impression shows real data instead of an empty state.
@@ -276,18 +492,24 @@ function createStore(env, ctx) {
                 return loadOverview({ noAutoExpand: true });
             }
             state.overview = data;
+            state.overviewKey = key;
+            state.overviewReceivedAt = Date.now();
             state.phase = "ready";
             state.error = "";
             state.banner = "";
+            state.hiddenDirty = false;
+            state.liveRpcUnsupported = false;
             state.lastLoadedAt = Date.now();
             if (state.detail && state.detail.id && data.live && data.live.inFlightSteps > 0 && options.live !== false) {
                 scheduleSoftRefresh(CONFIG.followUpRefreshSec);
             }
+            scheduleLiveTick();
             bump();
             return;
         }
+        const stillSame = !!state.overview && state.overviewKey === key;
         if (res.unavailable) {
-            if (state.overview) {
+            if (stillSame) {
                 state.banner = describeFailure(res);
                 bump();
             } else {
@@ -298,7 +520,7 @@ function createStore(env, ctx) {
             retryT.schedule(CONFIG.retryUnavailableSec, retryTick);
             return;
         }
-        if (state.overview) {
+        if (stillSame) {
             state.banner = describeFailure(res);
             bump();
         } else {
@@ -350,6 +572,8 @@ function createStore(env, ctx) {
         retryT.cancel();
         pollT.cancel();
         debounceT.cancel();
+        historyT.cancel();
+        liveDebounceT.cancel();
         const hadOverview = !!state.overview;
         if (!hadOverview) {
             state.phase = "loading";
@@ -414,14 +638,42 @@ function createStore(env, ctx) {
     function onShown() {
         if (!isVisible()) return;
         const now = Date.now();
-        if (now - lastShownEnsureAt < 600) return;
-        if (state.phase === "ready" && state.overview) {
+        if (state.phase === "syncing") {
+            scheduleLiveTick();
+            return; // poll loop already running
+        }
+        const key = queryKey(buildQuery());
+        const same = !!state.overview && state.overviewKey === key;
+        if (!same) lastShownEnsureAt = 0;
+        if (same && state.phase === "ready") {
+            if (state.hiddenDirty) {
+                state.hiddenDirty = false;
+                lastShownEnsureAt = now;
+                scheduleLiveRefresh(0);
+                loadOverview({ noAutoExpand: true });
+                return;
+            }
+            if (now - lastShownEnsureAt < 600) {
+                scheduleLiveTick();
+                return;
+            }
             lastShownEnsureAt = now;
             if (now - state.lastLoadedAt > CONFIG.staleMs) loadOverview({ noAutoExpand: true });
+            else scheduleLiveTick();
             return;
         }
-        if (state.phase === "syncing") return; // poll loop already running
+        if (state.loading && inflightKey === key) return;
+        if (now - lastShownEnsureAt < 600) return;
         lastShownEnsureAt = now;
+        if (state.overview && !same) {
+            clearOverviewForScopeChange();
+            bump();
+        }
+        const syncReady = !!(state.status && state.status.sync && state.status.sync.fullSyncDone && !state.status.sync.syncing);
+        if (syncReady) {
+            loadOverview({ noAutoExpand: true });
+            return;
+        }
         ensure(state.phase === "unavailable" || state.phase === "error");
     }
 
@@ -436,11 +688,19 @@ function createStore(env, ctx) {
         }
     }
 
-    /** Called by the live-event bridge; debounced so streaming turns refresh between steps. */
-    function onLiveEvent() {
+    /** Called by the live-event bridge: patch live state immediately and refresh history on boundaries. */
+    function onLiveEvent(event) {
         state.liveAt = Date.now();
-        if (!isVisible()) return;
-        if (state.phase === "ready" || state.phase === "loading") scheduleSoftRefresh(CONFIG.refreshDebounceSec);
+        const type = event && typeof event === "object" ? event.type : typeof event === "string" ? event : "";
+        if (!isVisible()) {
+            state.hiddenDirty = true;
+            return;
+        }
+        if (state.phase !== "ready" && state.phase !== "loading") return;
+        if (!state.liveRpcUnsupported) scheduleLiveRefresh(CONFIG.liveDebounceSec);
+        if (state.liveRpcUnsupported || (typeof type === "string" && isHistoryEvent(type))) {
+            scheduleHistoryRefresh();
+        }
     }
 
     function refresh() {
@@ -572,6 +832,7 @@ function createStore(env, ctx) {
         if (tab !== "sessions") state.detail = null;
         savePrefs({ tab });
         if (tab === "sessions" && state.pickerOpen) state.pickerOpen = false;
+        scheduleLiveTick();
         bump();
     }
 
@@ -642,6 +903,7 @@ function createStore(env, ctx) {
     /** Server connection came back: refresh whatever is on screen (or retry a failed load). */
     function onReconnect() {
         if (!isVisible()) return;
+        state.liveRpcUnsupported = false;
         if (state.phase === "unavailable" || state.phase === "error") {
             ensure(true);
             return;
@@ -652,14 +914,22 @@ function createStore(env, ctx) {
     /** The routed session changed: a "current session" view follows it. */
     function onRoutedChanged() {
         if (!isVisible()) return;
-        if (state.rangeKind === "current") loadOverview({ noAutoExpand: true });
+        if (state.rangeKind === "current") {
+            lastShownEnsureAt = 0;
+            if (state.phase === "syncing") return; // the syncing poller loads the current session once ready
+            // loadOverview drops the previous session's snapshot immediately when the scope changed.
+            loadOverview({ noAutoExpand: true });
+        }
     }
 
     // ---- Session drill-down ---------------------------------------------------------------------
 
+    let detailSeq = 0;
+
     async function openSession(id) {
         if (!id) return;
-        const detail = { id, loading: true, error: "", overview: null, timeline: null };
+        const seq = ++detailSeq;
+        const detail = { id, loading: true, error: "", overview: null, receivedAt: 0, timeline: null };
         state.detail = detail;
         state.tab = "sessions";
         bump();
@@ -667,18 +937,42 @@ function createStore(env, ctx) {
             rpc("overview", { range: { kind: "session", sessionId: id }, filters: { includeSubagents: false } }),
             rpc("timeline", { sessionId: id, limit: 400 }),
         ]);
-        if (disposed || state.detail !== detail) return;
+        if (disposed || seq !== detailSeq || state.detail !== detail) return;
         detail.loading = false;
-        if (ov.ok && ov.data) detail.overview = ov.data;
-        else detail.error = describeFailure(ov);
+        if (ov.ok && ov.data) {
+            detail.overview = ov.data;
+            detail.receivedAt = Date.now();
+        } else detail.error = describeFailure(ov);
         if (tl.ok && tl.data) detail.timeline = tl.data;
         else if (!detail.error) detail.error = describeFailure(tl);
+        scheduleLiveTick();
         bump();
     }
 
+    function refreshDetail() {
+        const detail = state.detail;
+        if (!detail || detail.loading || disposed) return;
+        const seq = ++detailSeq;
+        Promise.all([
+            rpc("overview", { range: { kind: "session", sessionId: detail.id }, filters: { includeSubagents: false } }),
+            rpc("timeline", { sessionId: detail.id, limit: 400 }),
+        ]).then(([ov, tl]) => {
+            if (disposed || seq !== detailSeq || state.detail !== detail) return;
+            if (ov.ok && ov.data) {
+                detail.overview = ov.data;
+                detail.receivedAt = Date.now();
+            }
+            if (tl.ok && tl.data) detail.timeline = tl.data;
+            scheduleLiveTick();
+            bump();
+        });
+    }
+
     function closeDetail() {
+        detailSeq++;
         state.detail = null;
         bump();
+        scheduleLiveTick();
     }
 
     // ---- Visibility hooks -----------------------------------------------------------------------
@@ -688,13 +982,22 @@ function createStore(env, ctx) {
     }
 
     function dialogClosed() {
-        debounceT.cancel();
+        if (!isVisible()) {
+            debounceT.cancel();
+            liveDebounceT.cancel();
+            historyT.cancel();
+            stopLiveTicker();
+        }
     }
 
     function notePanel(props) {
         if (!props) return;
-        if (props.directory) panelDirectory = props.directory;
-        if (props.sessionId) panelSessionId = props.sessionId;
+        const nextDirectory = props.directory || "";
+        const nextSession = props.sessionId || "";
+        const sessionChanged =
+            (nextSession && nextSession !== panelSessionId) || (nextDirectory && nextDirectory !== panelDirectory);
+        if (nextDirectory) panelDirectory = nextDirectory;
+        if (nextSession) panelSessionId = nextSession;
         if (props.active && !panelActive) {
             panelActive = true;
             lastShownEnsureAt = 0;
@@ -703,9 +1006,21 @@ function createStore(env, ctx) {
             task.defer(() => {
                 if (panelActive) onShown();
             });
+        } else if (props.active && panelActive && sessionChanged) {
+            // The panel follows the open session: never leave the old session's breakdown on screen.
+            alignPanelRange();
+            lastShownEnsureAt = 0;
+            task.defer(() => {
+                if (panelActive) onShown();
+            });
         } else if (!props.active && panelActive) {
             panelActive = false;
-            debounceT.cancel();
+            if (!isVisible()) {
+                debounceT.cancel();
+                liveDebounceT.cancel();
+                historyT.cancel();
+                stopLiveTicker();
+            }
         }
     }
 
@@ -732,6 +1047,12 @@ function createStore(env, ctx) {
 
     function panelClosed() {
         panelActive = false;
+        if (!isVisible()) {
+            debounceT.cancel();
+            liveDebounceT.cancel();
+            historyT.cancel();
+            stopLiveTicker();
+        }
     }
 
     function dispose() {
@@ -740,6 +1061,9 @@ function createStore(env, ctx) {
         pollT.cancel();
         debounceT.cancel();
         pickerT.cancel();
+        liveT.cancel();
+        historyT.cancel();
+        liveDebounceT.cancel();
     }
 
     return {
@@ -751,6 +1075,7 @@ function createStore(env, ctx) {
         isVisible,
         currentDirectory,
         routedSessionId,
+        overviewMatchesScope,
         hasActiveFilters,
         ensure,
         refresh,

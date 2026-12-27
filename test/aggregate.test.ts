@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { aggregate, type Dataset, type OverviewResult, type QuerySpec } from "../src/core/aggregate.ts"
+import { ACTIVE_CAP_MS, aggregate, type Dataset, type OverviewResult, type QuerySpec } from "../src/core/aggregate.ts"
 import { IDLE_TAIL_GRACE_MS } from "../src/core/aggregate.ts"
 import { makeSession, specCompaction, specShell, specStep, specTool, specTurn, tokens } from "./helpers.ts"
 
@@ -198,7 +198,7 @@ describe("idle tails and unfinished work", () => {
     expect(ov.active.ms).toBe(60_000)
   })
 
-  test("a recent unfinished step counts up to now and shows up as live overhead", () => {
+  test("a recent unfinished step counts up to now as live waiting for first token", () => {
     const start = NOW - 60_000
     const ds: Dataset = {
       sessions: [makeSession({ id: "live", timeCreated: start, timeUpdated: NOW - 5_000 })],
@@ -210,11 +210,58 @@ describe("idle tails and unfinished work", () => {
     }
     const ov = runOver(ds, { range: { kind: "all" } })
     expect(ov.active.ms).toBe(60_000)
-    expect(ov.overhead.wallMs).toBe(60_000)
-    expect(ov.overhead.kinds.find((k) => k.key === "failed")!.ms).toBe(50_000)
+    expect(cat(ov, "ttft").wallMs).toBe(50_000)
+    expect(cat(ov, "overhead").wallMs).toBe(10_000)
+    expect(ov.overhead.kinds.find((k) => k.key === "failed")!.ms).toBe(0)
     expect(ov.coverage.incomplete).toBe(1)
     expect(ov.live.inFlightSteps).toBe(1)
-    expect(ov.scope.sessions).toBe(1)
+    expect(ov.live.active).toEqual(["ttft"])
+    expect(ov.live.tail.caps.ttft).toBe(NOW - 50_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.windowCap).toBe(NOW - 50_000 + ACTIVE_CAP_MS)
+  })
+
+  test("a recent unfinished streaming step counts up to now as live model generation", () => {
+    const start = NOW - 20_000
+    const step = specStep({
+      sessionId: "stream",
+      id: "s-stream",
+      created: NOW - 12_000,
+      firstToken: NOW - 10_000,
+    })
+    const ds: Dataset = {
+      sessions: [makeSession({ id: "stream", timeCreated: start, timeUpdated: NOW - 2_000 })],
+      steps: [step],
+      tools: [],
+      compactions: [],
+      shells: [],
+      turns: [specTurn("stream", 0, start, null, { endSource: "open", trigger: "user" })],
+    }
+    const ov = runOver(ds, { range: { kind: "all" } })
+    expect(ov.active.ms).toBe(20_000)
+    expect(cat(ov, "ttft").wallMs).toBe(2_000)
+    expect(cat(ov, "model").wallMs).toBe(10_000)
+    expect(cat(ov, "overhead").wallMs).toBe(8_000)
+    // Live wall-clock attribution grows, but completed-step statistics stay untouched.
+    expect(ov.generation.effective.count).toBe(0)
+    expect(ov.live.active).toEqual(["model"])
+    expect(ov.live.tail.caps.model).toBe(NOW - 10_000 + ACTIVE_CAP_MS)
+  })
+
+  test("an unfinished failed step stays in overhead", () => {
+    const start = NOW - 60_000
+    const ds: Dataset = {
+      sessions: [makeSession({ id: "fail-live", timeCreated: start, timeUpdated: NOW - 5_000 })],
+      steps: [specStep({ sessionId: "fail-live", id: "s-open", created: NOW - 50_000, errorType: "provider" })],
+      tools: [],
+      compactions: [],
+      shells: [],
+      turns: [specTurn("fail-live", 0, start, null, { endSource: "open", trigger: "user" })],
+    }
+    const ov = runOver(ds, { range: { kind: "all" } })
+    expect(cat(ov, "ttft").wallMs).toBe(0)
+    expect(ov.overhead.wallMs).toBe(60_000)
+    expect(ov.overhead.kinds.find((k) => k.key === "failed")!.ms).toBe(50_000)
+    expect(ov.live.active).toEqual(["overhead"])
   })
 
   test("a dangling step from hours ago is not treated as live work", () => {
@@ -251,6 +298,111 @@ describe("idle tails and unfinished work", () => {
     expect(ov.active.ms).toBe(120_000)
     expect(ov.live.inFlightTools).toBe(1)
     expect(cat(ov, "shell").wallMs).toBe(59_000)
+    expect(ov.live.active).toEqual(["shell"])
+    expect(ov.live.tail.caps.shell).toBe(NOW - 59_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.windowCap).toBe(NOW - 59_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.rolling).toBe(false)
+    expect(ov.live.tail.rangeFrom).toBeNull()
+    expect(ov.live.tail.rangeTo).toBeNull()
+  })
+})
+
+describe("live tail snapshot", () => {
+  function liveDataset(now: number): Dataset {
+    const start = now - 120_000
+    const stepA = specStep({ sessionId: "A", id: "a1", created: start + 1_000, firstToken: start + 2_000, streamed: start + 10_000, completed: start + 12_000 })
+    const stepB = specStep({ sessionId: "B", id: "b1", created: start + 1_000, firstToken: start + 2_000, streamed: start + 10_000, completed: start + 12_000, agent: "plan" })
+    return {
+      sessions: [
+        makeSession({ id: "A", timeCreated: start, timeUpdated: now - 25_000, agent: "build" }),
+        makeSession({ id: "B", timeCreated: start, timeUpdated: now - 25_000, agent: "plan" }),
+      ],
+      steps: [stepA, stepB],
+      tools: [
+        specTool({ sessionId: "A", messageId: "a1", id: "a-shell", name: "shell", created: now - 20_000, ran: now - 20_000, status: "running" }),
+        specTool({ sessionId: "B", messageId: "b1", id: "b-read", name: "read", created: now - 8_000, ran: now - 8_000, status: "running" }),
+      ],
+      compactions: [],
+      shells: [],
+      turns: [
+        specTurn("A", 0, start, null, { endSource: "open", trigger: "user" }),
+        specTurn("B", 0, start, null, { endSource: "open", trigger: "user" }),
+      ],
+    }
+  }
+
+  test("a time range aggregates live categories across all sessions in the window", () => {
+    const ds = liveDataset(NOW)
+    const ov = runOver(ds, { range: { kind: "last7d" } })
+    expect(ov.live.active).toEqual(["shell", "tools"])
+    expect(ov.live.tail.caps.shell).toBe(NOW - 20_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.caps.tools).toBe(NOW - 8_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.windowCap).toBe(NOW - 8_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.rolling).toBe(true)
+    expect(ov.live.tail.rangeFrom).toBeNull()
+    expect(ov.live.tail.rangeTo).toBeNull()
+    // Wall-clock attribution is counted once: the shell (priority) covers the overlapping read.
+    expect(cat(ov, "shell").wallMs).toBe(20_000)
+    expect(cat(ov, "tools").wallMs).toBe(0)
+  })
+
+  test("a session-scoped view only includes that session's live work", () => {
+    const ds = liveDataset(NOW)
+    const ov = runOver(ds, { range: { kind: "session", sessionId: "A" } })
+    expect(ov.live.active).toEqual(["shell"])
+    expect(ov.live.tail.caps.shell).toBe(NOW - 20_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.caps.tools).toBe(NOW)
+  })
+
+  test("record filters restrict the live tail to matching records", () => {
+    const ds = liveDataset(NOW)
+    const ov = runOver(ds, { range: { kind: "last7d" }, filters: { agents: ["plan"] } })
+    expect(ov.live.active).toEqual(["tools"])
+    expect(ov.live.tail.caps.tools).toBe(NOW - 8_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.caps.shell).toBe(NOW)
+  })
+
+  test("a fixed custom range in the past has no live activity or growth", () => {
+    const ds = liveDataset(NOW)
+    const from = NOW - 3 * 3_600_000
+    const to = NOW - 3_600_000
+    const ov = runOver(ds, { range: { kind: "custom", from, to } })
+    expect(ov.live.active).toEqual([])
+    expect(ov.live.tail.rolling).toBe(false)
+    expect(ov.live.tail.rangeFrom).toBe(from)
+    expect(ov.live.tail.rangeTo).toBe(to)
+  })
+
+  test("a running compaction and background shell are live work", () => {
+    const start = NOW - 30_000
+    const ds: Dataset = {
+      sessions: [makeSession({ id: "c", timeCreated: start, timeUpdated: NOW - 5_000 })],
+      steps: [],
+      tools: [],
+      compactions: [specCompaction({ sessionId: "c", id: "comp", created: NOW - 9_000, status: "running" })],
+      shells: [specShell({ sessionId: "c", id: "sh", created: NOW - 7_000, status: "running" })],
+      turns: [specTurn("c", 0, start, null, { endSource: "open", trigger: "user" })],
+    }
+    const ov = runOver(ds, { range: { kind: "all" } })
+    expect(ov.live.active).toEqual(["shell", "compaction"])
+    expect(ov.live.tail.caps.shell).toBe(NOW - 7_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.caps.compaction).toBe(NOW - 9_000 + ACTIVE_CAP_MS)
+  })
+
+  test("a tool still streaming arguments counts for attribution but does not glow as running", () => {
+    const start = NOW - 30_000
+    const step = specStep({ sessionId: "s", id: "s1", created: NOW - 20_000, firstToken: NOW - 18_000, streamed: null, completed: null })
+    const ds: Dataset = {
+      sessions: [makeSession({ id: "s", timeCreated: start, timeUpdated: NOW - 5_000 })],
+      steps: [step],
+      tools: [specTool({ sessionId: "s", messageId: "s1", name: "read", created: NOW - 10_000, ran: null, status: "streaming" })],
+      compactions: [],
+      shells: [],
+      turns: [specTurn("s", 0, start, null, { endSource: "open", trigger: "user" })],
+    }
+    const ov = runOver(ds, { range: { kind: "all" } })
+    expect(ov.live.active).toEqual(["model"])
+    expect(ov.live.tail.caps.tools).toBe(NOW - 10_000 + ACTIVE_CAP_MS)
   })
 })
 

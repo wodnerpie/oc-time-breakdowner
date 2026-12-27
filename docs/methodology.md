@@ -20,7 +20,9 @@ Non-assistant session messages used for structure:
 - `user`, `synthetic`, `skill`, `compaction`, `shell` — turn triggers; `compaction` and `shell` rows also carry their own work records (`time.created`, status, completion).
 - `idle` — closes the currently open turn and carries its `outcome` (e.g. `completed`, `error`, `aborted`).
 
-**Live events.** OpenCode's local server projects durable session events into `session_message` / `session_part` and does not keep event rows in the `event` table. The server plugin subscribes to `ctx.event` while it runs and records timing fields it sees (`session.step.started`, `session.step.first-token`, `session.step.streamed`, `session.step.ended/failed`, `session.tool.input.started`, `session.tool.called`, `session.tool.success/failed`) into its own cache. On extraction, missing fields on a step or tool are filled from those observations and the record is marked `live` (shown as source `events`). Persisted data always wins when present.
+**Live events.** OpenCode's local server projects durable session events into `session_message` / `session_part` and does not keep event rows in the `event` table. The server plugin subscribes to `ctx.event` while it runs and records timing fields it sees (`session.step.started`, `session.step.first-token`, `session.step.streamed`, `session.step.ended/failed`, `session.tool.input.started`, `session.tool.called`, `session.tool.success/failed`, `session.shell.started/ended`, `session.compaction.started/ended/failed`, execution start/stop) into its own cache. On extraction, missing fields on a step or tool are filled from those observations and the record is marked `live` (shown as source `events`). Persisted data always wins when present.
+
+The same event stream also maintains an in-memory live view of what is currently open (steps in flight, running tools and shells, running compactions). A lightweight `live` RPC combines that with the last synced dataset snapshot — no database read or full aggregation — and returns the active categories plus an extension tail (`caps` per category and `windowCap`). The Desktop UI extrapolates the current overview from that tail a few times per second (open intervals all started at or before the snapshot, so future growth is a per-category suffix attributed by priority) and updates it on every milestone event; full overview refreshes are reserved for history-changing events and throttled on large datasets.
 
 ## 2. Normalized records
 
@@ -51,7 +53,7 @@ When computing **active windows** for a query:
 
 1. Each turn window `[start, end]` is clipped to the selected range `[from, to)`.
 2. **Idle tail grace.** For turns closed by an idle marker, `end` is capped at `lastActivity + 120 s`. Idle markers that arrive promptly (the normal case) are unaffected; a marker that arrived much later (crashed server, session left open, delayed persistence) does not turn the gap into execution time.
-3. **Open turns.** A turn without idle marker contributes up to its recorded end. Unsettled steps and running tools started within the last **15 minutes** extend the window up to `now` and count as live work; older dangling records only reach their own start timestamp and never invent time.
+3. **Open turns.** A turn without idle marker contributes up to its recorded end. Unsettled steps, running tools, running background shells and running compactions started within the last **15 minutes** extend the window up to `now` and count as live work; older dangling records only reach their own start timestamp and never invent time. While a step is in flight, its current phase is attributed live: before the first token the wait extends **Waiting for first token**, and between the first token and the streamed boundary it extends **Model generation**. Those live spans grow wall-clock attribution and shares only — TTFT/generation statistics and coverage still use recorded/settled values, and incomplete steps remain listed under *Incomplete*.
 4. The active windows of the view are the **union** of all clipped turn windows (across sessions). Active execution time is the total length of that union: concurrent sessions, parallel tools and overlapping subagents are counted once.
 
 **Range boundaries for records.** In timed ranges (`24h`, `7d`, `30d`, `custom`) a step, compaction or shell message is selected when its `created` time lies inside the range; its intervals are then clipped to the range. Session-scoped ranges (`Current`, `Session`) select sessions, not timestamps, and include the session's descendant subagent sessions unless *Include child sessions* is off.
@@ -74,8 +76,8 @@ Every instant inside the active windows is assigned to **one** category, by prio
 
 | Priority | Category | Intervals | Notes |
 | --- | --- | --- | --- |
-| 1 | **Waiting for first token** (`ttft`) | `[step.created, firstToken]` (clipped by `streamed`/`completed`) | Effective first token (recorded or approximated). |
-| 2 | **Model generation** (`model`) | `[firstToken, firstToken + generationMs]` | `generationMs = streamed - firstToken` (measured) or `completed - firstToken` (approximated). Includes reasoning and tool-argument tokens. |
+| 1 | **Waiting for first token** (`ttft`) | `[step.created, firstToken]` (clipped by `streamed`/`completed`); an unsettled, non-failed step with no first token yet extends to `now` while recent | Effective first token (recorded or approximated). |
+| 2 | **Model generation** (`model`) | `[firstToken, firstToken + generationMs]`; an unsettled step after its first token but before `streamed` extends to `now` while recent | `generationMs = streamed - firstToken` (measured) or `completed - firstToken` (approximated). Includes reasoning and tool-argument tokens. |
 | 3 | **Shell execution** (`shell`) | shell/batch tool calls: `[ran ?? created, completed]`; shell messages: `[created, completed]` | Background shell messages count as `shell (background)`. |
 | 4 | **Other tools** (`tools`) | non-shell, non-delegated tool calls: `[ran ?? created, completed]` | `subagent`/`task` calls follow the delegation rules below. |
 | 5 | **Context compaction** (`compaction`) | `[created, completed]` (or `created → now` while running and recent) | |
@@ -135,7 +137,7 @@ Those spans are merged per turn and clipped to the range. Attribution then runs 
 | `coverage.delegatedCalls` | Reliability, tool card | Delegation calls represented by child sessions. |
 | `coverage.sources` | Reliability | Steps by reconstruction source (`v2-parts`, `v2-embedded`, `v2-message`, `v1-legacy`, `events`). |
 | `notes` | Overview/Reliability | Plain-language caveats generated for the current view (approximation ratios, failed steps, clamps, delegation, pre-idle-marker data). |
-| `live` | header badge | In-flight steps and tools seen in the active windows. |
+| `live` | header badge, category bars | In-flight steps and tools seen in the active windows, active categories (whose bars show a moving live glow), and the extrapolation tail (`live.tail`) used for real-time ticking. |
 
 ## 9. Worked example
 

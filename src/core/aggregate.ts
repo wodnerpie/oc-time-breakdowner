@@ -24,9 +24,9 @@
 import {
   attribute,
   bucketOverlap,
-  intersect,
+  intersectDisjoint,
   merge,
-  subtract,
+  subtractDisjoint,
   totalLength,
   windowUnion,
   type CategoryIntervals,
@@ -96,6 +96,32 @@ export interface Dataset {
 }
 
 export type CategoryKey = "ttft" | "model" | "shell" | "tools" | "overhead"
+export type LiveCategory = "ttft" | "model" | "shell" | "tools" | "compaction"
+export type LiveActiveCategory = LiveCategory | "overhead"
+export const LIVE_CATEGORY_ORDER: readonly LiveCategory[] = ["ttft", "model", "shell", "tools", "compaction"]
+
+/**
+ * Cheap live tail: enough to extend this snapshot to a later instant without re-aggregating.
+ * Every open interval counted in the snapshot started at or before `at`, so at a future time T
+ * each category covers `(at, min(T, caps[category])]` and the open active windows cover
+ * `(at, min(T, windowCap)]`. Priority attribution over those suffixes is O(categories).
+ */
+export interface LiveTail {
+  /** Unix ms when this snapshot was computed. */
+  at: number
+  /** Latest time until which an open active window keeps extending; equals `at` when none is open. */
+  windowCap: number
+  /** Per-category latest extension time (>= `at`); a value equal to `at` means no live interval. */
+  caps: Record<LiveCategory, number>
+  /** Like `caps`, but only intervals that are actually executing right now (used for the live glow). */
+  glowCaps: Record<LiveCategory, number>
+  /** True for rolling time ranges whose `to` bound advances with `now` (24h, 7d, 30d). */
+  rolling: boolean
+  /** Fixed range lower bound, or null. Null for rolling ranges. */
+  rangeFrom: number | null
+  /** Fixed range upper bound, or null. Null for rolling ranges. */
+  rangeTo: number | null
+}
 
 export interface CategoryRow {
   key: "ttft" | "model" | "shell" | "tools" | "compaction" | "overhead"
@@ -323,7 +349,14 @@ export interface OverviewResult {
     agents: FilterOption[]
     projects: FilterOption[]
   }
-  live: { inFlightSteps: number; inFlightTools: number }
+  live: {
+    inFlightSteps: number
+    inFlightTools: number
+    /** Categories with live work in the view at `now` (glow indicators, in priority order). */
+    active: LiveActiveCategory[]
+    /** Snapshot tail for client-side real-time extrapolation between refreshes. */
+    tail: LiveTail
+  }
   notes: string[]
 }
 
@@ -454,6 +487,11 @@ function isOpenTool(tool: ToolRecord): boolean {
  */
 function openEnd(start: number, now: number): number {
   return now - start <= ACTIVE_CAP_MS ? Math.max(start, now) : start
+}
+
+/** Future time at which a recent open interval stops extending (mirrors `openEnd`). */
+function openCap(start: number, now: number): number {
+  return now - start <= ACTIVE_CAP_MS ? start + ACTIVE_CAP_MS : start
 }
 
 interface ModelInfo {
@@ -972,6 +1010,19 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
   let inFlightSteps = 0
   let inFlightTools = 0
 
+  const liveCaps: Record<LiveCategory, number> = { ttft: 0, model: 0, shell: 0, tools: 0, compaction: 0 }
+  const liveGlowCaps: Record<LiveCategory, number> = { ttft: 0, model: 0, shell: 0, tools: 0, compaction: 0 }
+  let liveWindowCap = 0
+  const noteCap = (category: LiveCategory, cap: number) => {
+    if (cap > liveCaps[category]) liveCaps[category] = cap
+  }
+  const noteGlowCap = (category: LiveCategory, cap: number) => {
+    if (cap > liveGlowCaps[category]) liveGlowCaps[category] = cap
+  }
+  const noteWindowCap = (cap: number) => {
+    if (cap > liveWindowCap) liveWindowCap = cap
+  }
+
   const clipRange = (start: number, end: number): Interval | null => {
     let s = start
     let e = Math.max(start, end)
@@ -1007,7 +1058,10 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     const first = effectiveFirstToken(step)
     const completed = step.completed
     const streamed = step.streamed
-    const openStepEnd = completed == null ? openEnd(streamed ?? first?.at ?? created, now) : completed
+    const openStepBase = streamed ?? first?.at ?? created
+    const openStepEnd = completed == null ? openEnd(openStepBase, now) : completed
+    const openStepCap = completed == null ? openCap(openStepBase, now) : 0
+    const failed = isFailedStep(step)
 
     // --- TTFT -----------------------------------------------------------------------------------
     if (first) {
@@ -1026,9 +1080,18 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       if (iv) ttftTagged.push({ ...iv, tag: info.key })
     } else {
       cov.ttftMissing++
-      // Failed or text-only steps with no observable first token wait in overhead.
-      const iv = clipRange(created, openStepEnd)
-      if (iv) failedTagged.push({ ...iv, tag: info.key })
+      if (completed == null && !failed) {
+        // In-flight step waiting for its first token: its current wait is live TTFT work.
+        // TTFT statistics/coverage stay untouched; only wall-clock attribution grows.
+        const iv = clipRange(created, openStepEnd)
+        if (iv) ttftTagged.push({ ...iv, tag: info.key })
+        noteCap("ttft", openStepCap)
+        noteGlowCap("ttft", openStepCap)
+      } else {
+        // Failed or text-only steps with no observable first token wait in overhead.
+        const iv = clipRange(created, openStepEnd)
+        if (iv) failedTagged.push({ ...iv, tag: info.key })
+      }
     }
 
     // --- Generation -----------------------------------------------------------------------------
@@ -1068,7 +1131,14 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     } else {
       cov.genMissing++
       if (!first) {
-        // Already represented in failed/unclassified overhead.
+        // Already represented as live TTFT wait or failed overhead above.
+      } else if (completed == null && streamed == null && !failed) {
+        // First token arrived but the response body has not ended: live model generation.
+        // Generation statistics/speed stay untouched until the streamed boundary is recorded.
+        const iv = clipRange(first.at, openStepEnd)
+        if (iv) modelTagged.push({ ...iv, tag: info.key })
+        noteCap("model", openStepCap)
+        noteGlowCap("model", openStepCap)
       } else {
         const iv = clipRange(first.at, openStepEnd)
         if (iv) settleTagged.push({ ...iv, tag: info.key })
@@ -1105,9 +1175,12 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     acc.toolWorkMs += duration
     if (open) {
       inFlightTools++
-      if (start < now) {
-        // still contributes to the timeline below
-      }
+      const category: LiveCategory = isShell ? "shell" : "tools"
+      const cap = openCap(start, now)
+      noteCap(category, cap)
+      // A tool part that is still streaming its arguments is not executing yet; only glow
+      // once it has actually been called/running.
+      if (tool.ran != null || tool.status === "running") noteGlowCap(category, cap)
     }
     const iv = clipRange(start, end)
     if (iv) (isShell ? shellTagged : toolsTagged).push({ ...iv, tag: info.key })
@@ -1128,6 +1201,11 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     acc.toolWorkMs += duration
     const iv = clipRange(shell.created, end)
     if (iv) shellTagged.push({ ...iv, tag: info.key })
+    if (open) {
+      const cap = openCap(shell.created, now)
+      noteCap("shell", cap)
+      noteGlowCap("shell", cap)
+    }
   }
 
   // Compactions
@@ -1139,6 +1217,11 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     if (!open) compactionDurations.push(duration)
     const iv = clipRange(comp.created, end)
     if (iv) compactionTagged.push({ ...iv, tag: info.key })
+    if (open) {
+      const cap = openCap(comp.created, now)
+      noteCap("compaction", cap)
+      noteGlowCap("compaction", cap)
+    }
     void agent
   }
 
@@ -1154,43 +1237,74 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
   // (each step spans dispatch → effective end, merged with its selected tools,
   // compactions and shells). Unselected work never turns into "overhead".
   const selectedSpansByTurn = new Map<string, Interval[]>()
+  const selectedTurnCaps = new Map<string, number>()
   if (recordFiltersActive) {
-    const add = (sessionId: string, turn: number, start: number, end: number) => {
+    const add = (sessionId: string, turn: number, start: number, end: number, cap?: number) => {
       const k = `${sessionId}#${turn}`
+      const spanEnd = Math.max(start, end)
       const list = selectedSpansByTurn.get(k)
-      const span = { start, end: Math.max(start, end) }
+      const span = { start, end: spanEnd }
       if (list) list.push(span)
       else selectedSpansByTurn.set(k, [span])
+      const ext = Math.max(spanEnd, cap == null ? spanEnd : cap)
+      if (ext > (selectedTurnCaps.get(k) ?? 0)) selectedTurnCaps.set(k, ext)
     }
     for (const step of stepsSelected) {
-      let end = step.completed ?? openEnd(step.streamed ?? effectiveFirstToken(step)?.at ?? step.created, now)
+      const base = step.streamed ?? effectiveFirstToken(step)?.at ?? step.created
+      let end = step.completed ?? openEnd(base, now)
+      let stepCap = step.completed == null ? Math.max(end, openCap(base, now)) : end
       if (step.streamed != null && step.streamed > end) end = step.streamed
       const first = effectiveFirstToken(step)
       if (first && first.at > end) end = first.at
+      if (end > stepCap) stepCap = end
       for (const tool of selectedToolsByMessage.get(step.id) ?? []) {
         const start = effectiveToolStart(tool)
         const tEnd = tool.completed ?? (isOpenTool(tool) ? openEnd(start, now) : start)
+        const tCap = isOpenTool(tool) ? openCap(start, now) : tEnd
         if (tEnd > end) end = tEnd
-        add(step.sessionId, step.turn, start, tEnd)
+        add(step.sessionId, step.turn, start, tEnd, tCap)
       }
-      add(step.sessionId, step.turn, step.created, end)
+      if (end > stepCap) stepCap = end
+      add(step.sessionId, step.turn, step.created, end, stepCap)
     }
     for (const { comp } of compactionsSelected) {
-      const end = comp.completed ?? (comp.status === "running" ? openEnd(comp.created, now) : comp.created)
-      add(comp.sessionId, comp.turn, comp.created, end)
+      const open = comp.completed == null && comp.status === "running"
+      const end = comp.completed ?? (open ? openEnd(comp.created, now) : comp.created)
+      add(comp.sessionId, comp.turn, comp.created, end, open ? openCap(comp.created, now) : end)
     }
     for (const { shell } of shellsSelected) {
-      const end = shell.completed ?? (shell.status === "running" ? openEnd(shell.created, now) : shell.created)
-      add(shell.sessionId, shell.turn, shell.created, end)
+      const open = shell.completed == null && shell.status === "running"
+      const end = shell.completed ?? (open ? openEnd(shell.created, now) : shell.created)
+      add(shell.sessionId, shell.turn, shell.created, end, open ? openCap(shell.created, now) : end)
+    }
+  }
+
+  // Running background shells / compactions extend their open turn window too.
+  const openWorkByTurn = new Map<string, Array<{ base: number }>>()
+  if (!recordFiltersActive) {
+    const addOpenWork = (sessionId: string, turn: number, base: number) => {
+      const key = `${sessionId}#${turn}`
+      const list = openWorkByTurn.get(key)
+      if (list) list.push({ base })
+      else openWorkByTurn.set(key, [{ base }])
+    }
+    for (const { comp } of compactionsSelected) {
+      if (comp.completed == null && comp.status === "running") addOpenWork(comp.sessionId, comp.turn, comp.created)
+    }
+    for (const { shell } of shellsSelected) {
+      if (shell.completed == null && shell.status === "running") addOpenWork(shell.sessionId, shell.turn, shell.created)
     }
   }
 
   for (const turn of turnsInScope) {
     let spans: Interval[]
+    let turnCap = 0
     if (recordFiltersActive) {
-      const list = selectedSpansByTurn.get(`${turn.sessionId}#${turn.index}`)
+      const key = `${turn.sessionId}#${turn.index}`
+      const list = selectedSpansByTurn.get(key)
       if (!list || list.length === 0) continue
       spans = merge(list)
+      turnCap = selectedTurnCaps.get(key) ?? 0
     } else {
       let start = turn.start
       let end: number
@@ -1202,20 +1316,33 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
         end = Math.min(end, lastActivity + IDLE_TAIL_GRACE_MS)
       } else {
         end = Math.max(turn.start, turn.end ?? turn.start)
-        // Open activity at the tail of a turn: an unsettled step or running tool that
-        // started recently extends the window up to `now`.
+        turnCap = end
+        // Open activity at the tail of a turn: an unsettled step, running tool, background shell
+        // or running compaction that started recently extends the window up to `now`.
         for (const step of stepsBySession.get(turn.sessionId) ?? []) {
           if (step.turn !== turn.index) continue
           if (step.completed == null) {
-            const oe = openEnd(step.streamed ?? effectiveFirstToken(step)?.at ?? step.created, now)
+            const base = step.streamed ?? effectiveFirstToken(step)?.at ?? step.created
+            const oe = openEnd(base, now)
             if (oe > end) end = oe
+            const c = openCap(base, now)
+            if (c > turnCap) turnCap = c
           }
           for (const tool of selectedToolsByMessage.get(step.id) ?? []) {
             if (isOpenTool(tool)) {
-              const oe = openEnd(effectiveToolStart(tool), now)
+              const toolBase = effectiveToolStart(tool)
+              const oe = openEnd(toolBase, now)
               if (oe > end) end = oe
+              const c = openCap(toolBase, now)
+              if (c > turnCap) turnCap = c
             }
           }
+        }
+        for (const item of openWorkByTurn.get(`${turn.sessionId}#${turn.index}`) ?? []) {
+          const oe = openEnd(item.base, now)
+          if (oe > end) end = oe
+          const c = openCap(item.base, now)
+          if (c > turnCap) turnCap = c
         }
       }
       spans = [{ start, end }]
@@ -1231,7 +1358,10 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       if (list) list.push(iv)
       else sessionWindows.set(turn.sessionId, [iv])
     }
-    if (counted) turnsCounted++
+    if (counted) {
+      turnsCounted++
+      if (turnCap > 0) noteWindowCap(turnCap)
+    }
   }
 
   const activeWindows = windowUnion(windows)
@@ -1250,10 +1380,10 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
 
   // Overhead detail: classify the remainder (active time not covered by the five measured categories).
   const remaining = attribution.remaining
-  const failedCovered = intersect(remaining, merge(failedTagged))
-  const afterFailed = subtract(remaining, failedCovered)
-  const settleCovered = intersect(afterFailed, merge(settleTagged))
-  const otherCovered = subtract(afterFailed, settleCovered)
+  const failedCovered = intersectDisjoint(remaining, merge(failedTagged))
+  const afterFailed = subtractDisjoint(remaining, failedCovered)
+  const settleCovered = intersectDisjoint(afterFailed, merge(settleTagged))
+  const otherCovered = subtractDisjoint(afterFailed, settleCovered)
 
   const ws = (values: number[]) => statFromValues(values)
   const ttftAll = [...ttftRecordedValues, ...ttftApproxValues]
@@ -1767,6 +1897,56 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
 
   const options = ctx.options ?? { models: [], providers: [], efforts: [], agents: [], projects: [] }
 
+  // ---- Live tail --------------------------------------------------------------------------------
+  // Open intervals counted above all start at or before `now`, so at any future instant T each
+  // category covers `(now, min(T, cap)]` and the open turn windows cover `(now, min(T, windowCap)]`.
+  // Clients extrapolate growth from this in O(categories) until the next overview refresh.
+  const rolling = range.kind === "last24h" || range.kind === "last7d" || range.kind === "last30d"
+  const liveTailCaps: Record<LiveCategory, number> = {
+    ttft: Math.max(now, liveCaps.ttft),
+    model: Math.max(now, liveCaps.model),
+    shell: Math.max(now, liveCaps.shell),
+    tools: Math.max(now, liveCaps.tools),
+    compaction: Math.max(now, liveCaps.compaction),
+  }
+  const liveTailGlowCaps: Record<LiveCategory, number> = {
+    ttft: Math.max(now, liveGlowCaps.ttft),
+    model: Math.max(now, liveGlowCaps.model),
+    shell: Math.max(now, liveGlowCaps.shell),
+    tools: Math.max(now, liveGlowCaps.tools),
+    compaction: Math.max(now, liveGlowCaps.compaction),
+  }
+  const liveTailWindowCap = Math.max(now, liveWindowCap)
+  const nowInRange = rolling || ((range.from == null || now >= range.from) && (range.to == null || now < range.to))
+  const liveActive: LiveActiveCategory[] = []
+  if (nowInRange && liveTailWindowCap > now) {
+    // Glow for every category with work actually executing, plus the highest-priority category
+    // whose wall-clock share is growing at this instant (covers streaming tool-argument tails).
+    const activeSet = new Set<LiveCategory>()
+    for (const category of LIVE_CATEGORY_ORDER) {
+      if (liveTailGlowCaps[category] > now) activeSet.add(category)
+    }
+    for (const category of LIVE_CATEGORY_ORDER) {
+      if (liveTailCaps[category] > now) {
+        activeSet.add(category)
+        break
+      }
+    }
+    for (const category of LIVE_CATEGORY_ORDER) {
+      if (activeSet.has(category)) liveActive.push(category)
+    }
+    if (liveActive.length === 0) liveActive.push("overhead")
+  }
+  const liveTail: LiveTail = {
+    at: now,
+    windowCap: liveTailWindowCap,
+    caps: liveTailCaps,
+    glowCaps: liveTailGlowCaps,
+    rolling,
+    rangeFrom: rolling ? null : range.from,
+    rangeTo: rolling ? null : range.to,
+  }
+
   return {
     generatedAt: Date.now(),
     now,
@@ -1888,7 +2068,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     sessions: trimmedSessions,
     coverage,
     options,
-    live: { inFlightSteps, inFlightTools },
+    live: { inFlightSteps, inFlightTools, active: liveActive, tail: liveTail },
     notes,
   }
 }

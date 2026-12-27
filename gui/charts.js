@@ -7,6 +7,7 @@
 
 const ui = require("@opencode/ui");
 const { STACK_ORDER, meta } = require("./theme.js");
+const comp = require("./components.js");
 
 const TAU = Math.PI * 2;
 
@@ -198,18 +199,27 @@ function histogram(opts) {
     });
 }
 
-/** Thin proportion bar: segments [{ value, color, label }]. */
+/** Thin proportion bar: segments [{ value, color, label }]. opts.live adds a moving glow. */
 function coverageBar(opts) {
     const segs = (opts.segments || []).filter((s) => s.value > 0);
     const total = segs.reduce((a, s) => a + s.value, 0);
     const height = opts.height || 6;
+    const live = !!opts.live;
+    const trackProps = { key: opts.key || "cov", w: "full", h: height, gap: 0, radius: height / 2, clip: true };
+    if (live) trackProps.help = opts.liveHelp || "Live — this share is updating in real time";
     if (total <= 0) {
+        if (live) {
+            trackProps.fill = "surface-3";
+            return ui.row(trackProps, [comp.glowLayer(opts.glowColor || "accent", height, { key: "glow" })]);
+        }
         return ui.box({ key: opts.key || "cov", w: "full", h: height, radius: height / 2, fill: "surface-3" });
     }
-    return ui.row({ key: opts.key || "cov", w: "full", h: height, gap: 0, radius: height / 2, clip: true }, segs.map((s, i) => {
+    const children = segs.map((s, i) => {
         const pctW = Math.max(2, Math.round((s.value / total) * 1000) / 10);
         return ui.box({ key: "seg" + i, h: height, w: pctW + "%", fill: s.color, radius: height / 2 });
-    }));
+    });
+    if (live) children.push(comp.glowLayer(opts.glowColor || segs[0].color, height, { key: "glow" }));
+    return ui.row(trackProps, children);
 }
 
 module.exports = { donut, stackedBars, axisLabels, activeLine, histogram, coverageBar, TAU };

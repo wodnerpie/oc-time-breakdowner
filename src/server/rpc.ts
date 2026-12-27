@@ -27,6 +27,7 @@ export const rpcDefinition = {
   id: RPC_ID,
   methods: {
     overview: { input: PASS_THROUGH, output: PASS_THROUGH },
+    live: { input: PASS_THROUGH, output: PASS_THROUGH },
     status: { input: PASS_THROUGH, output: PASS_THROUGH },
     sync: { input: PASS_THROUGH, output: PASS_THROUGH },
     timeline: { input: PASS_THROUGH, output: PASS_THROUGH },
@@ -89,8 +90,20 @@ export function createHandlers(engine: Engine, collector: LiveCollector) {
   return {
     async overview(input: unknown): Promise<OverviewResult> {
       const query = sanitizeInput(input)
-      await engine.ensureSynced({ maxAgeMs: 1200, extraDirty: liveDirty() })
+      // A live event newer than the last sync may not be in the cache/projection yet:
+      // don't let the short max-age skip return a stale snapshot during an active turn.
+      const sync = engine.syncInfo()
+      const lastSyncStarted = sync.lastSync ? sync.lastSync.startedAt : 0
+      const lastLiveEvent = collector.snapshot().lastEventAt ?? 0
+      const maxAgeMs = lastLiveEvent > lastSyncStarted ? 0 : 1200
+      await engine.ensureSynced({ maxAgeMs, extraDirty: liveDirty() })
       return clean(engine.overview(query))
+    },
+
+    /** Fast live-state refresh from the dataset snapshot + in-memory collector events (no DB read). */
+    async live(input: unknown) {
+      const query = sanitizeInput(input)
+      return clean(engine.liveState(collector.liveSnapshot(), query))
     },
 
     async status(): Promise<StatusResult> {

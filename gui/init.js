@@ -162,21 +162,36 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     // ---- Live refresh hooks ---------------------------------------------------------------------
-    // Only events that change the shape of a turn trigger a refresh, and the store debounces
-    // them so a busy streaming session refreshes at most about once per step.
+    // Every milestone that changes live state (step phase, tool/shell start and end, compaction,
+    // execution start/stop, session lifecycle) triggers a debounced overview refresh. The store
+    // extrapolates open intervals between refreshes so durations and shares tick in real time, and
+    // glows the category bar of whatever is running.
     const liveEvents = [
-        "session.step.ended",
-        "session.step.failed",
+        "session.execution.started",
         "session.execution.succeeded",
         "session.execution.failed",
         "session.execution.interrupted",
+        "session.step.started",
+        "session.step.first-token",
+        "session.step.streamed",
+        "session.step.ended",
+        "session.step.failed",
+        "session.retry.scheduled",
+        "session.tool.input.started",
+        "session.tool.called",
+        "session.tool.success",
+        "session.tool.failed",
+        "session.shell.started",
+        "session.shell.ended",
+        "session.compaction.started",
         "session.compaction.ended",
+        "session.compaction.failed",
         "session.idle",
         "session.created",
         "session.deleted",
     ];
     for (const type of liveEvents) {
-        Server.OnEvent(type).Connect(() => store.onLiveEvent());
+        Server.OnEvent(type).Connect((event) => store.onLiveEvent(event || { type }));
     }
 
     Server.Connected.Connect((up) => {
