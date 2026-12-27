@@ -695,6 +695,18 @@ export interface AggregateContext {
   /** Global filter options (from the whole cache) for the UI dropdowns. */
   options?: OverviewResult["options"]
   database?: CoverageInfo["database"]
+  /**
+   * Sessions currently waiting for the next step's first token (OpenCode publishes
+   * `session.step.started` only together with the first token, so the pending wait
+   * is known from live events rather than persisted steps).
+   */
+  pendingFirstToken?: readonly PendingFirstToken[]
+}
+
+export interface PendingFirstToken {
+  sessionId: string
+  /** When the wait began (execution start or previous step end). */
+  at: number
 }
 
 function normalizeFilters(filters: QueryFilters | undefined): Required<QueryFilters> & { includeSubagents: boolean } {
@@ -1032,6 +1044,52 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     return { start: s, end: e }
   }
 
+  // Pending first-token waits inferred from live events (execution start / previous step end).
+  // OpenCode only persists a step once its first output arrives, so without this the TTFT wait
+  // of a running step would not appear until it is already over.
+  const pendingFirstTokenBySession = new Map<string, { at: number; cap: number; turnIndex: number | null }>()
+  const latestTurnBySession = new Map<string, number>()
+  for (const turn of dataset.turns) {
+    const prev = latestTurnBySession.get(turn.sessionId)
+    if (prev == null || turn.index > prev) latestTurnBySession.set(turn.sessionId, turn.index)
+  }
+  const openStepSessions = new Set<string>()
+  for (const step of stepsSelected) if (step.completed == null) openStepSessions.add(step.sessionId)
+  for (const pending of ctx.pendingFirstToken ?? []) {
+    const sessionId = pending?.sessionId
+    if (!sessionId || !Number.isFinite(pending.at)) continue
+    if (!scopeIds.has(sessionId) || openStepSessions.has(sessionId)) continue
+    const session = sessionsById.get(sessionId)
+    if (!session) continue
+    const sm = parseSessionModel(session)
+    const providerId = sm?.providerId ?? "unknown"
+    const modelId = sm?.modelId ?? "unknown"
+    const variant = sm?.variant ?? null
+    const agent = session.agent ?? "unknown"
+    if (recordFiltersActive) {
+      if (modelFilter.size > 0 && !modelFilter.has(baseModelKey(providerId, modelId))) continue
+      if (providerFilter.size > 0 && !providerFilter.has(providerId)) continue
+      if (effortFilter.size > 0 && !effortFilter.has(effortKey(variant))) continue
+      if (agentFilter.size > 0 && !agentFilter.has(agent)) continue
+    }
+    const at = Math.min(pending.at, now)
+    if (!inRange(at, range.from, range.to)) continue
+    const turnIndex = latestTurnBySession.get(sessionId) ?? null
+    if (turnIndex != null) {
+      const turn = dataset.turns.find((t) => t.sessionId === sessionId && t.index === turnIndex)
+      if (turn && turn.endSource === "idle") continue
+    }
+    const tag = fullModelKey(providerId, modelId, variant)
+    const cap = openCap(at, now)
+    const iv = clipRange(at, openEnd(at, now))
+    if (iv) ttftTagged.push({ ...iv, tag })
+    noteCap("ttft", cap)
+    noteGlowCap("ttft", cap)
+    if (!pendingFirstTokenBySession.has(sessionId)) {
+      pendingFirstTokenBySession.set(sessionId, { at, cap, turnIndex })
+    }
+  }
+
   for (const step of stepsSelected) {
     const info = stepModel(step)
     const acc = modelAcc(info)
@@ -1277,6 +1335,10 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       const end = shell.completed ?? (open ? openEnd(shell.created, now) : shell.created)
       add(shell.sessionId, shell.turn, shell.created, end, open ? openCap(shell.created, now) : end)
     }
+    for (const [sessionId, pending] of pendingFirstTokenBySession) {
+      if (pending.turnIndex == null) continue
+      add(sessionId, pending.turnIndex, pending.at, openEnd(pending.at, now), pending.cap)
+    }
   }
 
   // Running background shells / compactions extend their open turn window too.
@@ -1344,6 +1406,12 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
           const c = openCap(item.base, now)
           if (c > turnCap) turnCap = c
         }
+        const pending = pendingFirstTokenBySession.get(turn.sessionId)
+        if (pending && pending.turnIndex === turn.index) {
+          const oe = openEnd(pending.at, now)
+          if (oe > end) end = oe
+          if (pending.cap > turnCap) turnCap = pending.cap
+        }
       }
       spans = [{ start, end }]
     }
@@ -1362,6 +1430,20 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       turnsCounted++
       if (turnCap > 0) noteWindowCap(turnCap)
     }
+  }
+
+  // A pending first-token wait whose session has no persisted turn yet (projection lag or a brand-new
+  // session) still needs an active window so its live TTFT wait is counted.
+  for (const [sessionId, pending] of pendingFirstTokenBySession) {
+    if (pending.turnIndex != null) continue
+    const iv = clipRange(pending.at, openEnd(pending.at, now))
+    if (!iv) continue
+    windows.push(iv)
+    activeSessionIds.add(sessionId)
+    const list = sessionWindows.get(sessionId)
+    if (list) list.push(iv)
+    else sessionWindows.set(sessionId, [iv])
+    noteWindowCap(pending.cap)
   }
 
   const activeWindows = windowUnion(windows)

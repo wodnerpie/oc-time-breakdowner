@@ -150,7 +150,7 @@ export class LiveCollector {
   private ensureLiveSession(sessionId: string): LiveCollectorSession {
     let s = this.liveSessions.get(sessionId)
     if (!s) {
-      s = { sessionId, parentId: null, projectId: null, agent: null, model: null }
+      s = { sessionId, parentId: null, projectId: null, agent: null, model: null, executing: null, pendingTtftAt: null }
       this.liveSessions.set(sessionId, s)
     }
     return s
@@ -234,6 +234,7 @@ export class LiveCollector {
       case "session.created": {
         const info = this.ensureLiveSession(sessionId)
         info.deleted = false
+        info.pendingTtftAt = null
         if (typeof data.parentID === "string") info.parentId = data.parentID
         if (typeof data.projectID === "string") info.projectId = data.projectID
         if (typeof data.agent === "string") info.agent = data.agent
@@ -244,6 +245,8 @@ export class LiveCollector {
       case "session.deleted": {
         const info = this.ensureLiveSession(sessionId)
         info.deleted = true
+        info.executing = false
+        info.pendingTtftAt = null
         this.closeSessionWork(sessionId, at, false, now)
         return
       }
@@ -263,25 +266,39 @@ export class LiveCollector {
         return
       }
       case "session.execution.started": {
-        this.touchSession(sessionId, now)
+        const info = this.ensureLiveSession(sessionId)
+        info.executing = true
+        // The step record (and its dispatch time) is not persisted until the first token arrives.
+        info.pendingTtftAt = at
+        this.markUpdated(sessionId, now)
         return
       }
       case "session.execution.succeeded":
       case "session.execution.failed":
       case "session.execution.interrupted": {
         if (type === "session.execution.interrupted" && data.reason === "shutdown") return
+        const info = this.ensureLiveSession(sessionId)
+        info.executing = false
+        info.pendingTtftAt = null
+        this.markUpdated(sessionId, now)
         this.closeSessionWork(sessionId, at, type === "session.execution.failed", now)
         return
       }
       case "session.idle": {
         if (data.reason === "shutdown") return
+        const info = this.ensureLiveSession(sessionId)
+        info.executing = false
+        info.pendingTtftAt = null
         this.closeSessionWork(sessionId, at, false, now)
         return
       }
       case "session.step.started": {
         const messageId = data.assistantMessageID
         if (typeof messageId !== "string") return
-        this.touchSession(sessionId, now)
+        const info = this.ensureLiveSession(sessionId)
+        info.executing = true
+        info.pendingTtftAt = null
+        this.markUpdated(sessionId, now)
         const step = upsertStep(messageId)
         const started = typeof data.started === "number" && Number.isFinite(data.started) ? data.started : at
         step.created = started
@@ -304,6 +321,8 @@ export class LiveCollector {
         const messageId = data.assistantMessageID
         if (typeof messageId !== "string") return
         this.touchSession(sessionId, now)
+        const info = this.ensureLiveSession(sessionId)
+        info.pendingTtftAt = null
         const step = upsertStep(messageId)
         step.firstToken = at
         return
@@ -323,6 +342,11 @@ export class LiveCollector {
         step.completed = at
         const finish = typeof data.finish === "string" ? data.finish : null
         if (finish === "error" || finish === "aborted") step.failed = true
+        const info = this.ensureLiveSession(sessionId)
+        if (info.executing !== false) {
+          info.executing = true
+          info.pendingTtftAt = at
+        }
         return
       }
       case "session.step.failed": {
@@ -331,6 +355,17 @@ export class LiveCollector {
         const step = upsertStep(messageId)
         step.completed = at
         step.failed = true
+        const info = this.ensureLiveSession(sessionId)
+        if (info.executing !== false) {
+          info.executing = true
+          info.pendingTtftAt = at
+        }
+        return
+      }
+      case "session.retry.scheduled": {
+        // Retry backoff sits between attempts and is not first-token wait of a dispatched step.
+        const info = this.ensureLiveSession(sessionId)
+        info.pendingTtftAt = null
         return
       }
       case "session.tool.input.started": {
@@ -397,6 +432,8 @@ export class LiveCollector {
       case "session.compaction.started": {
         const id = typeof data.inputID === "string" ? data.inputID : typeof event.id === "string" ? event.id : `${at}`
         const key = `${sessionId}|${id}`
+        const info = this.ensureLiveSession(sessionId)
+        info.pendingTtftAt = null
         if (!this.liveCompactions.has(key)) {
           this.liveCompactions.set(key, {
             key,
@@ -431,6 +468,9 @@ export class LiveCollector {
           }
           this.markUpdated(target.key, now)
         }
+        const info = this.ensureLiveSession(sessionId)
+        if (info.executing === true) info.pendingTtftAt = at
+        else info.pendingTtftAt = null
         return
       }
       default:

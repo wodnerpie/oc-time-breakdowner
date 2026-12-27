@@ -20,6 +20,7 @@ import {
   type LiveCategory,
   type LiveTail,
   type OverviewResult,
+  type PendingFirstToken,
   type QuerySpec,
 } from "./aggregate.ts"
 import { SHELL_TOOL_NAMES, SUBAGENT_TOOL_NAMES } from "./extract.ts"
@@ -37,6 +38,10 @@ export interface LiveCollectorSession {
   agent: string | null
   model: string | null
   deleted?: boolean
+  /** False once the execution ended; null/undefined when unknown. */
+  executing?: boolean | null
+  /** When the wait for the next step's first token began, if one is pending. */
+  pendingTtftAt?: number | null
 }
 
 export interface LiveCollectorStep {
@@ -90,6 +95,25 @@ export interface CollectorLiveSnapshot {
   tools: LiveCollectorTool[]
   shells: LiveCollectorShell[]
   compactions: LiveCollectorCompaction[]
+}
+
+/** Sessions currently waiting for the next step's first token (no step record exists yet). */
+export function pendingFirstTokens(collector: CollectorLiveSnapshot): PendingFirstToken[] {
+  const busy = new Set<string>()
+  for (const s of collector.steps) if (s.completed == null) busy.add(s.sessionId)
+  for (const t of collector.tools) {
+    if (t.completed == null && (t.status === "running" || t.status === "streaming")) busy.add(t.sessionId)
+  }
+  for (const sh of collector.shells) if (sh.completed == null) busy.add(sh.sessionId)
+  for (const c of collector.compactions) if (c.completed == null) busy.add(c.sessionId)
+  const out: PendingFirstToken[] = []
+  for (const s of collector.sessions) {
+    if (s.deleted) continue
+    if (s.pendingTtftAt == null || s.executing === false) continue
+    if (busy.has(s.sessionId)) continue
+    out.push({ sessionId: s.sessionId, at: s.pendingTtftAt })
+  }
+  return out
 }
 
 /** Pre-indexed open records from the persisted dataset snapshot (rebuilt when the dataset reloads). */
@@ -290,6 +314,14 @@ export function computeLiveState(
     if (list) list.push(c)
     else collectorCompactionsBySession.set(c.sessionId, [c])
   }
+  const pendingCandidates = new Map<string, number>()
+  for (const s of collector.sessions) {
+    if (s.deleted) continue
+    if (s.pendingTtftAt != null && s.executing !== false) {
+      pendingCandidates.set(s.sessionId, Math.min(s.pendingTtftAt, now))
+    }
+  }
+  const collectorBusySessions = new Set<string>()
 
   // DB tool map keyed messageId|callId (for merging metadata into collector events).
   const dbToolsByKey = new Map<string, ToolRecord>()
@@ -391,6 +423,7 @@ export function computeLiveState(
       inFlightSteps++
       continue
     }
+    collectorBusySessions.add(cs.sessionId)
     if (!dbStepKeys.has(key)) inFlightSteps++
     const base = streamed ?? first ?? created
     noteWindow(openCap(base))
@@ -477,6 +510,7 @@ export function computeLiveState(
   }
   for (const ct of collectorToolsByKey.values()) {
     if (ct.completed != null) continue
+    if (ct.status === "running" || ct.status === "streaming") collectorBusySessions.add(ct.sessionId)
     const key = `${ct.messageId}|${ct.callId}`
     if (dbToolKeys.has(key)) continue
     const dbTool = dbToolsByKey.get(key)
@@ -516,6 +550,7 @@ export function computeLiveState(
   }
   for (const cs of collectorShellsById.values()) {
     if (cs.completed != null) continue
+    collectorBusySessions.add(cs.sessionId)
     if (deleted.has(cs.sessionId) || !scopeIds.has(cs.sessionId)) continue
     if (shellKeys.has(`${cs.sessionId}|${cs.shellId}`)) continue
     if (!inRange(cs.created, rangeFrom, rangeTo)) continue
@@ -553,6 +588,7 @@ export function computeLiveState(
   }
   for (const cs of collector.compactions) {
     if (cs.completed != null) continue
+    collectorBusySessions.add(cs.sessionId)
     if (deleted.has(cs.sessionId) || !scopeIds.has(cs.sessionId)) continue
     if (compactionKeys.has(cs.key)) continue
     if (!inRange(cs.created, rangeFrom, rangeTo)) continue
@@ -566,6 +602,21 @@ export function computeLiveState(
     noteWindow(cap)
     noteCap("compaction", cap)
     noteGlow("compaction", cap)
+  }
+
+  // ---- Pending first-token waits ----------------------------------------------------------------
+  // OpenCode publishes `session.step.started` together with the first token, so a session that is
+  // executing with no open step/tool/compaction yet is still waiting for first-token output.
+  for (const [sessionId, pendingAt] of pendingCandidates) {
+    if (deleted.has(sessionId) || !scopeIds.has(sessionId)) continue
+    if (collectorBusySessions.has(sessionId)) continue
+    if (!inRange(pendingAt, rangeFrom, rangeTo)) continue
+    const info = sessionRecordInfo(sessionMap.get(sessionId))
+    if (!recordAllowed(info.agent, info.providerId, info.modelId, info.variant)) continue
+    const cap = openCap(pendingAt)
+    noteWindow(cap)
+    noteCap("ttft", cap)
+    noteGlow("ttft", cap)
   }
 
   // ---- Active list + tail -----------------------------------------------------------------------

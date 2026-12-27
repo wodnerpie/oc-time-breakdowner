@@ -307,6 +307,64 @@ describe("idle tails and unfinished work", () => {
   })
 })
 
+describe("pending first-token waits", () => {
+  function pendingDataset(now: number) {
+    const start = now - 120_000
+    return {
+      sessions: [makeSession({ id: "A", timeCreated: start, timeUpdated: now - 30_000, agent: "build", model: JSON.stringify({ id: "model-a", providerID: "prov" }) })],
+      steps: [],
+      tools: [],
+      compactions: [],
+      shells: [],
+      turns: [specTurn("A", 0, now - 5_000, now - 5_000, { endSource: "activity", trigger: "user" })],
+    } satisfies Dataset
+  }
+
+  test("a pending first-token wait extends the active window and attributes live TTFT", () => {
+    const ds = pendingDataset(NOW)
+    const ov = aggregate(
+      ds,
+      { range: { kind: "all" }, filters: { includeSubagents: true } },
+      { now: NOW, pendingFirstToken: [{ sessionId: "A", at: NOW - 4_000 }] },
+    )
+    expect(ov.active.ms).toBe(5_000)
+    expect(cat(ov, "ttft").wallMs).toBe(4_000)
+    expect(cat(ov, "overhead").wallMs).toBe(1_000)
+    expect(ov.live.active).toEqual(["ttft"])
+    expect(ov.live.tail.caps.ttft).toBe(NOW - 4_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.windowCap).toBe(NOW - 4_000 + ACTIVE_CAP_MS)
+    expect(ov.coverage.incomplete).toBe(0)
+    expect(ov.ttft.effective.count).toBe(0)
+  })
+
+  test("pending first-token waits respect session scope and record filters", () => {
+    const ds = pendingDataset(NOW)
+    const ctx = { now: NOW, pendingFirstToken: [{ sessionId: "A", at: NOW - 4_000 }] }
+    const otherScope = aggregate(ds, { range: { kind: "session", sessionId: "missing" }, filters: { includeSubagents: true } }, ctx)
+    expect(otherScope.live.active).toEqual([])
+    const matching = aggregate(ds, { range: { kind: "all" }, filters: { agents: ["build"], includeSubagents: true } }, ctx)
+    expect(matching.live.active).toEqual(["ttft"])
+    expect(cat(matching, "ttft").wallMs).toBe(4_000)
+    const mismatch = aggregate(ds, { range: { kind: "all" }, filters: { agents: ["plan"], includeSubagents: true } }, ctx)
+    expect(mismatch.live.active).toEqual([])
+    expect(cat(mismatch, "ttft").wallMs).toBe(0)
+  })
+
+  test("a pending wait without a persisted turn still creates a live window", () => {
+    const ds = pendingDataset(NOW)
+    const noTurns: Dataset = { ...ds, turns: [] }
+    const ov = aggregate(
+      noTurns,
+      { range: { kind: "last7d" }, filters: { includeSubagents: true } },
+      { now: NOW, pendingFirstToken: [{ sessionId: "A", at: NOW - 2_000 }] },
+    )
+    expect(ov.active.ms).toBe(2_000)
+    expect(cat(ov, "ttft").wallMs).toBe(2_000)
+    expect(ov.live.active).toEqual(["ttft"])
+    expect(ov.live.tail.rolling).toBe(true)
+  })
+})
+
 describe("live tail snapshot", () => {
   function liveDataset(now: number): Dataset {
     const start = now - 120_000

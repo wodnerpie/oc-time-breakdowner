@@ -14,7 +14,7 @@ import {
   type QuerySpec,
 } from "../core/aggregate.ts"
 import { SHELL_TOOL_NAMES, SUBAGENT_TOOL_NAMES } from "../core/extract.ts"
-import { buildDbLiveSnapshot, computeLiveState, type CollectorLiveSnapshot, type DbLiveSnapshot } from "../core/live.ts"
+import { buildDbLiveSnapshot, computeLiveState, pendingFirstTokens, type CollectorLiveSnapshot, type DbLiveSnapshot } from "../core/live.ts"
 import type { SessionBundle } from "../core/types.ts"
 import { SourceReader, defaultDbPath, type SourceStatus } from "./source.ts"
 import { CacheStore, defaultCacheDir } from "./store.ts"
@@ -292,7 +292,7 @@ export class Engine {
       : { path: this.source.dbPath, exists: false, sizeBytes: null, schema: { hasSessionV2: false, hasSessionMessage: false, hasSessionPart: false, hasSessionV1: false, hasMessageV1: false, hasPartV1: false, hasEvent: false, hasProject: false, tables: [] }, eventRows: null, opencodeVersion: null }
   }
 
-  overview(query: QuerySpec, now: number = Date.now()): OverviewResult {
+  overview(query: QuerySpec, now: number = Date.now(), collectorState?: CollectorLiveSnapshot): OverviewResult {
     const dataset = this.dataset()
     const live = this.cache.liveCounts()
     const status = this.sourceStatus()
@@ -300,6 +300,7 @@ export class Engine {
     const result = aggregate(dataset, query, {
       now,
       options: this.options(),
+      pendingFirstToken: collectorState ? pendingFirstTokens(collectorState) : undefined,
       database: {
         sessions: dataset.sessions.length,
         projects,

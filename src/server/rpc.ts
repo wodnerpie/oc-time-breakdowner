@@ -97,7 +97,7 @@ export function createHandlers(engine: Engine, collector: LiveCollector) {
       const lastLiveEvent = collector.snapshot().lastEventAt ?? 0
       const maxAgeMs = lastLiveEvent > lastSyncStarted ? 0 : 1200
       await engine.ensureSynced({ maxAgeMs, extraDirty: liveDirty() })
-      return clean(engine.overview(query))
+      return clean(engine.overview(query, Date.now(), collector.liveSnapshot()))
     },
 
     /** Fast live-state refresh from the dataset snapshot + in-memory collector events (no DB read). */

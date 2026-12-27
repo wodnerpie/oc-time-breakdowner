@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { ACTIVE_CAP_MS } from "../src/core/aggregate.ts"
-import { buildDbLiveSnapshot, computeLiveState, type CollectorLiveSnapshot } from "../src/core/live.ts"
+import { buildDbLiveSnapshot, computeLiveState, pendingFirstTokens, type CollectorLiveSnapshot } from "../src/core/live.ts"
 import { LiveCollector } from "../src/server/live.ts"
 import { CacheStore } from "../src/server/store.ts"
 import { makeSession, specCompaction, specShell, specStep, specTool, specTurn } from "./helpers.ts"
@@ -17,6 +17,70 @@ function emptyCollector(): CollectorLiveSnapshot {
 const ALL = { range: { kind: "all" as const }, filters: { includeSubagents: true } }
 
 describe("computeLiveState (dataset snapshot + collector events)", () => {
+  test("a collector pending first-token wait is live TTFT even before any step record exists", () => {
+    const start = NOW - 30_000
+    const ds = {
+      sessions: [makeSession({ id: "s1", timeCreated: start, timeUpdated: NOW - 5_000, agent: "build", model: JSON.stringify({ id: "model-a", providerID: "prov" }) })],
+      steps: [],
+      tools: [],
+      compactions: [],
+      shells: [],
+      turns: [specTurn("s1", 0, NOW - 5_000, NOW - 5_000, { endSource: "activity" })],
+    }
+    const db = buildDbLiveSnapshot(ds)
+    const collector: CollectorLiveSnapshot = {
+      sessions: [
+        {
+          sessionId: "s1",
+          parentId: null,
+          projectId: "p1",
+          agent: "build",
+          model: JSON.stringify({ id: "model-a", providerID: "prov" }),
+          executing: true,
+          pendingTtftAt: NOW - 3_000,
+        },
+      ],
+      steps: [],
+      tools: [],
+      shells: [],
+      compactions: [],
+    }
+    const live = computeLiveState(db, collector, ALL, NOW)
+    expect(live.active).toEqual(["ttft"])
+    expect(live.tail.caps.ttft).toBe(NOW - 3_000 + ACTIVE_CAP_MS)
+    expect(live.tail.windowCap).toBe(NOW - 3_000 + ACTIVE_CAP_MS)
+    expect(live.inFlightSteps).toBe(0)
+
+    const filteredOut = computeLiveState(db, collector, { range: { kind: "all" }, filters: { agents: ["plan"], includeSubagents: true } }, NOW)
+    expect(filteredOut.active).toEqual([])
+    expect(filteredOut.tail.windowCap).toBe(NOW)
+
+    // Once a step/first-token is observed, the pending wait is cleared and the step takes over.
+    const withStep: CollectorLiveSnapshot = {
+      ...collector,
+      sessions: [{ ...collector.sessions[0], pendingTtftAt: null }],
+      steps: [
+        {
+          id: "m1",
+          sessionId: "s1",
+          created: NOW - 3_000,
+          firstToken: NOW - 500,
+          streamed: null,
+          completed: null,
+          failed: false,
+          agent: "build",
+          providerId: "prov",
+          modelId: "model-a",
+          variant: null,
+        },
+      ],
+    }
+    const model = computeLiveState(db, withStep, ALL, NOW)
+    expect(model.active).toEqual(["model"])
+    expect(model.tail.caps.ttft).toBe(NOW)
+    expect(model.tail.caps.model).toBe(NOW - 500 + ACTIVE_CAP_MS)
+  })
+
   test("a running shell in the DB snapshot is live with its extension cap", () => {
     const start = NOW - 30_000
     const step = specStep({ sessionId: "s1", id: "a1", created: start + 1_000, firstToken: start + 2_000, streamed: start + 10_000, completed: start + 12_000 })
@@ -261,6 +325,42 @@ describe("LiveCollector live state tracking", () => {
     expect(snap.tools[0].completed).toBe(t0 + 2000)
     expect(snap.shells[0].completed).toBe(t0 + 2000)
     expect(snap.compactions[0].completed).toBe(t0 + 2000)
+    expect(snap.sessions[0]).toMatchObject({ executing: false, pendingTtftAt: null })
+    cache.close()
+  })
+
+  test("pending first-token waits are tracked between execution start and step output", () => {
+    const cache = new CacheStore(tmpDir())
+    const collector = new LiveCollector(cache)
+    const sid = "ses_pending"
+    const base = { sessionID: sid }
+    collector.handle({ id: "e1", type: "session.created", created: 1_000, data: { ...base, agent: "build", model: { providerID: "prov", id: "model-a" } } }, 1_000)
+    collector.handle({ id: "e2", type: "session.execution.started", created: 2_000, data: base }, 2_000)
+    expect(collector.liveSnapshot().sessions[0]).toMatchObject({ executing: true, pendingTtftAt: 2_000 })
+    expect(pendingFirstTokens(collector.liveSnapshot())).toEqual([{ sessionId: sid, at: 2_000 }])
+
+    // Step.Started is published at the first token; it clears the pending wait and starts model generation.
+    collector.handle({ id: "e3", type: "session.step.started", created: 5_000, data: { ...base, assistantMessageID: "m1", agent: "build", model: { providerID: "prov", id: "model-a" }, started: 2_100 } }, 5_000)
+    collector.handle({ id: "e4", type: "session.step.first-token", created: 5_000, data: { ...base, assistantMessageID: "m1" } }, 5_000)
+    expect(collector.liveSnapshot().sessions[0].pendingTtftAt).toBeNull()
+    expect(pendingFirstTokens(collector.liveSnapshot())).toEqual([])
+
+    // When the step settles (after tools), the next step's first-token wait begins.
+    collector.handle({ id: "e5", type: "session.step.ended", created: 9_000, data: { ...base, assistantMessageID: "m1", finish: "stop" } }, 9_000)
+    expect(collector.liveSnapshot().sessions[0].pendingTtftAt).toBe(9_000)
+    expect(pendingFirstTokens(collector.liveSnapshot())).toEqual([{ sessionId: sid, at: 9_000 }])
+
+    // Execution ending clears it again.
+    collector.handle({ id: "e6", type: "session.execution.succeeded", created: 9_200, data: base }, 9_200)
+    expect(collector.liveSnapshot().sessions[0]).toMatchObject({ executing: false, pendingTtftAt: null })
+    expect(pendingFirstTokens(collector.liveSnapshot())).toEqual([])
+
+    // A retry scheduled after a failed step is not a dispatched step's first-token wait.
+    collector.handle({ id: "e7", type: "session.execution.started", created: 10_000, data: base }, 10_000)
+    collector.handle({ id: "e8", type: "session.step.failed", created: 11_000, data: { ...base, assistantMessageID: "m2", error: { type: "provider", message: "x" } } }, 11_000)
+    expect(collector.liveSnapshot().sessions[0].pendingTtftAt).toBe(11_000)
+    collector.handle({ id: "e9", type: "session.retry.scheduled", created: 11_100, data: { ...base, assistantMessageID: "m2", attempt: 2, at: 12_000 } }, 11_100)
+    expect(collector.liveSnapshot().sessions[0].pendingTtftAt).toBeNull()
     cache.close()
   })
 })
