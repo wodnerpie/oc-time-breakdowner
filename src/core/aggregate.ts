@@ -1214,6 +1214,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
         // Generation statistics/speed stay untouched until the streamed boundary is recorded.
         const iv = clipRange(first.at, openStepEnd)
         if (iv) modelTagged.push({ ...iv, tag: info.key })
+        genSpanByStep.set(step.id, { start: first.at, end: openStepEnd })
         noteCap("model", openStepCap)
         noteGlowCap("model", openStepCap)
       } else {
@@ -2021,7 +2022,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
         `${overlappingToolSteps.size} step(s) executed tools before the stream ended (such as ACP/multi-turn steps or parallel tool dispatch); executing tool intervals are attributed to shell/tools rather than model generation, while raw generation spans and tok/s may still include tool time or inter-tool waits.`,
       )
     }
-    if (dataset.turns.length > 0 && !dataset.turns.some((t) => t.endSource === "idle") && dataset.sessions.some((s) => s.version && !s.version.startsWith("1."))) {
+    if (dataset.turns.length > 0 && !dataset.turns.some((t) => t.endSource === "idle") && dataset.sessions.some((s) => s.store === "v1" || (!!s.version && s.version.startsWith("1.")))) {
       notes.push("This data predates OpenCode's idle markers; turn windows are reconstructed from prompt and activity timestamps.")
     }
   }

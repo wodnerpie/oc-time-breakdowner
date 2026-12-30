@@ -560,6 +560,57 @@ describe("tools executing inside a step stream (ACP / parallel dispatch)", () =>
     expect(ov.coverage.toolOpen).toBe(1)
     expect(ov.shell.open).toBe(0)
   })
+
+  test("in-flight ACP step executing a shell notes tool overlap and does not claim v2.7.0 predates idle markers", () => {
+    const start = NOW - 30_000
+    const step = specStep({
+      sessionId: "acp-live",
+      id: "a1",
+      created: NOW - 25_000,
+      firstToken: NOW - 22_000,
+      streamed: null,
+      completed: null,
+      providerId: "agy",
+      modelId: "gemini-helium",
+    })
+    const shell = specTool({
+      sessionId: "acp-live",
+      messageId: "a1",
+      name: "shell",
+      created: NOW - 15_000,
+      ran: NOW - 15_000,
+      completed: NOW - 5_000,
+      status: "completed",
+      callId: "c1",
+    })
+    const ds: Dataset = {
+      sessions: [makeSession({ id: "acp-live", version: "2.7.0", store: "v2", timeCreated: start, timeUpdated: NOW - 5_000 })],
+      steps: [step],
+      tools: [shell],
+      compactions: [],
+      shells: [],
+      turns: [specTurn("acp-live", 0, start, NOW - 5_000, { endSource: "activity", trigger: "user" })],
+    }
+    const ov = runOver(ds, { range: { kind: "current", sessionId: "acp-live" } })
+    expect(cat(ov, "shell").wallMs).toBe(10_000)
+    expect(cat(ov, "model").wallMs).toBe(12_000)
+    expect(ov.notes.some((n) => /before the stream ended/i.test(n))).toBe(true)
+    expect(ov.notes.some((n) => /predates OpenCode's idle markers/i.test(n))).toBe(false)
+  })
+
+  test("legacy v1 data without idle markers still notes pre-idle reconstruction", () => {
+    const step = specStep({ sessionId: "legacy-1", id: "a1", created: T0 + 1_000, firstToken: T0 + 2_000, streamed: T0 + 4_000, completed: T0 + 4_000 })
+    const ds: Dataset = {
+      sessions: [makeSession({ id: "legacy-1", version: "1.9.0", store: "v1", timeCreated: T0, timeUpdated: T0 + 4_000 })],
+      steps: [step],
+      tools: [],
+      compactions: [],
+      shells: [],
+      turns: [specTurn("legacy-1", 0, T0, T0 + 4_000, { endSource: "activity", trigger: "user" })],
+    }
+    const ov = runOver(ds, { range: { kind: "all" } })
+    expect(ov.notes.some((n) => /predates OpenCode's idle markers/i.test(n))).toBe(true)
+  })
 })
 
 describe("parallel work and concurrency", () => {
