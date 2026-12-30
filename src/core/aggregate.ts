@@ -12,12 +12,14 @@
  *    Gaps between turns are user inactivity and are excluded from active time.
  * 2. Turn windows are clipped to the selected time range and merged; their
  *    union is the *Total active execution time*.
- * 3. Category intervals (TTFT, model generation, shell, other tools,
- *    compaction) are laid over the active windows in priority order:
- *    ttft > model > shell > other tools > compaction. Each instant is
- *    attributed at most once, so parallel tool calls, background shells,
- *    subagents and concurrent sessions never double count wall-clock time.
- *    Anything still uncovered inside the windows is *other overhead*.
+ * 3. Category intervals (TTFT, executing shell, executing other tools, model
+ *    generation, streaming tool arguments, compaction) are laid over the active
+ *    windows in priority order:
+ *    ttft > shell (executing) > tools (executing) > model > shell/tools
+ *    (streaming args) > compaction. Each instant is attributed at most once, so
+ *    parallel tool calls, background shells, subagents, multi-turn ACP steps
+ *    and concurrent sessions never double count wall-clock time. Anything still
+ *    uncovered inside the windows is *other overhead*.
  * 4. Sums of raw intervals ("work volume") are reported separately, so
  *    concurrency is visible rather than hidden.
  */
@@ -98,7 +100,7 @@ export interface Dataset {
 export type CategoryKey = "ttft" | "model" | "shell" | "tools" | "overhead"
 export type LiveCategory = "ttft" | "model" | "shell" | "tools" | "compaction"
 export type LiveActiveCategory = LiveCategory | "overhead"
-export const LIVE_CATEGORY_ORDER: readonly LiveCategory[] = ["ttft", "model", "shell", "tools", "compaction"]
+export const LIVE_CATEGORY_ORDER: readonly LiveCategory[] = ["ttft", "shell", "tools", "model", "compaction"]
 
 /**
  * Cheap live tail: enough to extend this snapshot to a later instant without re-aggregating.
@@ -113,6 +115,8 @@ export interface LiveTail {
   windowCap: number
   /** Per-category latest extension time (>= `at`); a value equal to `at` means no live interval. */
   caps: Record<LiveCategory, number>
+  /** Extension times for tool parts still streaming arguments (attributed below `model`). */
+  streamCaps?: { shell: number; tools: number }
   /** Like `caps`, but only intervals that are actually executing right now (used for the live glow). */
   glowCaps: Record<LiveCategory, number>
   /** True for rolling time ranges whose `to` bound advances with `now` (24h, 7d, 30d). */
@@ -477,6 +481,11 @@ function effectiveToolStart(tool: ToolRecord): number {
 
 function isOpenTool(tool: ToolRecord): boolean {
   return tool.completed == null && (tool.status === "running" || tool.status === "streaming")
+}
+
+/** True once a tool has begun executing (or settled), not while still streaming its arguments. */
+export function isExecutingTool(tool: Pick<ToolRecord, "ran" | "status">): boolean {
+  return tool.ran != null || (tool.status !== "streaming" && tool.status !== "pending")
 }
 
 /**
@@ -940,11 +949,15 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
   // ---- 3. Effective ends and category intervals --------------------------------------------------
   const ttftTagged: TaggedInterval[] = []
   const modelTagged: TaggedInterval[] = []
-  const shellTagged: TaggedInterval[] = []
-  const toolsTagged: TaggedInterval[] = []
+  const shellExecTagged: TaggedInterval[] = []
+  const shellStreamTagged: TaggedInterval[] = []
+  const toolsExecTagged: TaggedInterval[] = []
+  const toolsStreamTagged: TaggedInterval[] = []
   const compactionTagged: TaggedInterval[] = []
   const failedTagged: TaggedInterval[] = []
   const settleTagged: TaggedInterval[] = []
+  const genSpanByStep = new Map<string, Interval>()
+  const overlappingToolSteps = new Set<string>()
 
   const ttftRecordedValues: number[] = []
   const ttftApproxValues: number[] = []
@@ -1021,12 +1034,17 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
 
   let inFlightSteps = 0
   let inFlightTools = 0
+  let shellOpen = 0
 
   const liveCaps: Record<LiveCategory, number> = { ttft: 0, model: 0, shell: 0, tools: 0, compaction: 0 }
+  const liveStreamCaps: { shell: number; tools: number } = { shell: 0, tools: 0 }
   const liveGlowCaps: Record<LiveCategory, number> = { ttft: 0, model: 0, shell: 0, tools: 0, compaction: 0 }
   let liveWindowCap = 0
   const noteCap = (category: LiveCategory, cap: number) => {
     if (cap > liveCaps[category]) liveCaps[category] = cap
+  }
+  const noteStreamCap = (category: "shell" | "tools", cap: number) => {
+    if (cap > liveStreamCaps[category]) liveStreamCaps[category] = cap
   }
   const noteGlowCap = (category: LiveCategory, cap: number) => {
     if (cap > liveGlowCaps[category]) liveGlowCaps[category] = cap
@@ -1165,6 +1183,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       const startGen = first?.at ?? created
       const iv = clipRange(startGen, startGen + gen.ms)
       if (iv) modelTagged.push({ ...iv, tag: info.key })
+      genSpanByStep.set(step.id, { start: startGen, end: startGen + gen.ms })
       const genTokens = step.tokens.output + step.tokens.reasoning
       acc.genRecords++
       acc.genMsSum += gen.ms
@@ -1213,9 +1232,13 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     const end = tool.completed ?? (open ? openEnd(start, now) : start)
     const duration = Math.max(0, end - start)
     const isShell = SHELL_TOOL_NAMES.has(tool.name)
+    const executing = isExecutingTool(tool)
     cov.toolCalls++
     if (tool.completed != null) cov.toolEnded++
-    else if (open) cov.toolOpen++
+    else if (open) {
+      cov.toolOpen++
+      if (isShell) shellOpen++
+    }
     if (tool.status === "error") cov.failed += 0
 
     const spark = isShell ? shellStats : toolStats
@@ -1233,15 +1256,28 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     acc.toolWorkMs += duration
     if (open) {
       inFlightTools++
-      const category: LiveCategory = isShell ? "shell" : "tools"
+      const category: "shell" | "tools" = isShell ? "shell" : "tools"
       const cap = openCap(start, now)
-      noteCap(category, cap)
-      // A tool part that is still streaming its arguments is not executing yet; only glow
-      // once it has actually been called/running.
-      if (tool.ran != null || tool.status === "running") noteGlowCap(category, cap)
+      if (executing) {
+        noteCap(category, cap)
+        noteGlowCap(category, cap)
+      } else {
+        // A tool part that is still streaming its arguments is not executing yet: attribute it
+        // below model generation and do not glow as running.
+        noteStreamCap(category, cap)
+      }
+    }
+    const genSpan = genSpanByStep.get(step.id)
+    if (executing && genSpan && end > start && start < genSpan.end && end > genSpan.start) {
+      overlappingToolSteps.add(step.id)
     }
     const iv = clipRange(start, end)
-    if (iv) (isShell ? shellTagged : toolsTagged).push({ ...iv, tag: info.key })
+    if (iv) {
+      const target = isShell
+        ? executing ? shellExecTagged : shellStreamTagged
+        : executing ? toolsExecTagged : toolsStreamTagged
+      target.push({ ...iv, tag: info.key })
+    }
   }
 
   // Shell messages (background shells opened outside the shell tool)
@@ -1258,8 +1294,9 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     if (!open) shellDurations.push(duration)
     acc.toolWorkMs += duration
     const iv = clipRange(shell.created, end)
-    if (iv) shellTagged.push({ ...iv, tag: info.key })
+    if (iv) shellExecTagged.push({ ...iv, tag: info.key })
     if (open) {
+      shellOpen++
       const cap = openCap(shell.created, now)
       noteCap("shell", cap)
       noteGlowCap("shell", cap)
@@ -1452,13 +1489,26 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
   // ---- 5. Attribution ---------------------------------------------------------------------------
   const categories: CategoryIntervals[] = [
     { key: "ttft", intervals: ttftTagged },
+    { key: "shell", intervals: shellExecTagged },
+    { key: "tools", intervals: toolsExecTagged },
     { key: "model", intervals: modelTagged },
-    { key: "shell", intervals: shellTagged },
-    { key: "tools", intervals: toolsTagged },
+    { key: "shell_stream", intervals: shellStreamTagged },
+    { key: "tools_stream", intervals: toolsStreamTagged },
     { key: "compaction", intervals: compactionTagged },
   ]
   const attribution = attribute(activeWindows, categories)
-  const attr = (key: string) => attribution.wall[key] ?? { total: 0, byTag: {} }
+  const mergedWall = (primary: string, extra?: string) => {
+    const a = attribution.wall[primary] ?? { total: 0, byTag: {} }
+    const b = extra ? attribution.wall[extra] : undefined
+    if (!b || b.total === 0) return a
+    const byTag: Record<string, number> = { ...a.byTag }
+    for (const [tag, ms] of Object.entries(b.byTag)) byTag[tag] = (byTag[tag] ?? 0) + ms
+    return { total: a.total + b.total, byTag }
+  }
+  const attr = (key: string) =>
+    key === "shell" ? mergedWall("shell", "shell_stream") : key === "tools" ? mergedWall("tools", "tools_stream") : (attribution.wall[key] ?? { total: 0, byTag: {} })
+  const shellWorkMs = totalLength(shellExecTagged) + totalLength(shellStreamTagged)
+  const toolsWorkMs = totalLength(toolsExecTagged) + totalLength(toolsStreamTagged)
 
   // Overhead detail: classify the remainder (active time not covered by the five measured categories).
   const remaining = attribution.remaining
@@ -1535,7 +1585,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       label: CATEGORY_LABELS.shell,
       wallMs: attr("shell").total,
       share: share(attr("shell").total),
-      workMs: totalLength(shellTagged),
+      workMs: shellWorkMs,
       count: shellSummary.count,
       avgMs: round(shellSummary.avg, 1),
       medianMs: round(shellSummary.median, 1),
@@ -1550,7 +1600,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       label: CATEGORY_LABELS.tools,
       wallMs: attr("tools").total,
       share: share(attr("tools").total),
-      workMs: totalLength(toolsTagged),
+      workMs: toolsWorkMs,
       count: toolsSummary.count,
       avgMs: round(toolsSummary.avg, 1),
       medianMs: round(toolsSummary.median, 1),
@@ -1581,7 +1631,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       wallMs: overheadTotal,
       share: share(overheadTotal),
       workMs: totalLength(failedTagged) + totalLength(settleTagged) + totalLength(otherCovered),
-      count: ttftEff.count + genEff.count + shellSummary.count + toolsSummary.count + compactionsSelected.length,
+      count: failedCovered.length + settleCovered.length + otherCovered.length,
       avgMs: null,
       medianMs: null,
       p90Ms: null,
@@ -1738,9 +1788,10 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
   // Attributed intervals per category (union across tags).
   const attributedByCategory = new Map<string, Interval[]>()
   for (const entry of attribution.attributed) {
-    const list = attributedByCategory.get(entry.key)
+    const key = entry.key === "shell_stream" ? "shell" : entry.key === "tools_stream" ? "tools" : entry.key
+    const list = attributedByCategory.get(key)
     if (list) list.push(...entry.intervals)
-    else attributedByCategory.set(entry.key, [...entry.intervals])
+    else attributedByCategory.set(key, [...entry.intervals])
   }
   const trendActive = bucketOverlap(activeWindows, buckets.edges)
   const trendWall = new Map<string, number[]>()
@@ -1965,6 +2016,11 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     if (cov.stale > 0) notes.push(`${cov.stale} step(s) had a completion time far past every recorded activity boundary (delayed idle persistence in older releases); those completion times were clamped to the last observed boundary.`)
     if (delegatedCalls > 0) notes.push(`${delegatedCalls} subagent delegation call(s) are excluded from tool time and represented by their child sessions instead.`)
     if (uncoveredSubagentCalls > 0) notes.push(`${uncoveredSubagentCalls} subagent call(s) had no separate child session recorded (older releases); their wait time is counted under other tools.`)
+    if (overlappingToolSteps.size > 0) {
+      notes.push(
+        `${overlappingToolSteps.size} step(s) executed tools before the stream ended (such as ACP/multi-turn steps or parallel tool dispatch); executing tool intervals are attributed to shell/tools rather than model generation, while raw generation spans and tok/s may still include tool time or inter-tool waits.`,
+      )
+    }
     if (dataset.turns.length > 0 && !dataset.turns.some((t) => t.endSource === "idle") && dataset.sessions.some((s) => s.version && !s.version.startsWith("1."))) {
       notes.push("This data predates OpenCode's idle markers; turn windows are reconstructed from prompt and activity timestamps.")
     }
@@ -1973,7 +2029,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     notes.push("Selected steps fall outside the active windows (for example when filtering by a model that was only used in gaps).")
   }
 
-  const workMs = totalLength(ttftTagged) + totalLength(modelTagged) + totalLength(shellTagged) + totalLength(toolsTagged) + totalLength(compactionTagged) + totalLength(failedTagged) + totalLength(settleTagged)
+  const workMs = totalLength(ttftTagged) + totalLength(modelTagged) + shellWorkMs + toolsWorkMs + totalLength(compactionTagged) + totalLength(failedTagged) + totalLength(settleTagged)
   const rootIds = new Set([...activeSessionIds].map((id) => rootOf(sessionsById, id)))
   const subagentCount = [...activeSessionIds].filter((id) => sessionsById.get(id)?.parentId != null).length
 
@@ -1990,6 +2046,10 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     shell: Math.max(now, liveCaps.shell),
     tools: Math.max(now, liveCaps.tools),
     compaction: Math.max(now, liveCaps.compaction),
+  }
+  const liveTailStreamCaps = {
+    shell: Math.max(now, liveStreamCaps.shell),
+    tools: Math.max(now, liveStreamCaps.tools),
   }
   const liveTailGlowCaps: Record<LiveCategory, number> = {
     ttft: Math.max(now, liveGlowCaps.ttft),
@@ -2008,8 +2068,17 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     for (const category of LIVE_CATEGORY_ORDER) {
       if (liveTailGlowCaps[category] > now) activeSet.add(category)
     }
-    for (const category of LIVE_CATEGORY_ORDER) {
-      if (liveTailCaps[category] > now) {
+    const capOrder: Array<[LiveCategory, number]> = [
+      ["ttft", liveTailCaps.ttft],
+      ["shell", liveTailCaps.shell],
+      ["tools", liveTailCaps.tools],
+      ["model", liveTailCaps.model],
+      ["shell", liveTailStreamCaps.shell],
+      ["tools", liveTailStreamCaps.tools],
+      ["compaction", liveTailCaps.compaction],
+    ]
+    for (const [category, cap] of capOrder) {
+      if (cap > now) {
         activeSet.add(category)
         break
       }
@@ -2023,6 +2092,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
     at: now,
     windowCap: liveTailWindowCap,
     caps: liveTailCaps,
+    streamCaps: liveTailStreamCaps,
     glowCaps: liveTailGlowCaps,
     rolling,
     rangeFrom: rolling ? null : range.from,
@@ -2099,10 +2169,10 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       summary: roundSummary(shellSummary),
       wallMs: Math.round(attr("shell").total),
       share: share(attr("shell").total),
-      workMs: Math.round(totalLength(shellTagged)),
+      workMs: Math.round(shellWorkMs),
       errors: shellErrors,
       calls: shellCalls,
-      open: cov.toolOpen,
+      open: shellOpen,
       byTool: [...shellStats.entries()]
         .map(([name, e]) => ({ name, count: e.count, totalMs: Math.round(e.totalMs), avgMs: round(e.count ? e.totalMs / e.count : null, 1), errors: e.errors }))
         .sort((a, b) => b.totalMs - a.totalMs),
@@ -2111,7 +2181,7 @@ export function aggregate(dataset: Dataset, query: QuerySpec, ctx: AggregateCont
       summary: roundSummary(toolsSummary),
       wallMs: Math.round(attr("tools").total),
       share: share(attr("tools").total),
-      workMs: Math.round(totalLength(toolsTagged)),
+      workMs: Math.round(toolsWorkMs),
       calls: toolsCalls,
       errors: toolsErrors,
       byName: [...toolStats.entries()]

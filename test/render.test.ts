@@ -188,4 +188,71 @@ describe("live glow rendering", () => {
     expect(json).toContain("Loading current session")
     expect(json).not.toContain("Old session")
   })
+
+  test("current session header shows the session's own span instead of the database start date", () => {
+    const start = Date.UTC(2026, 11, 30, 18, 48, 0)
+    const end = Date.UTC(2026, 11, 30, 18, 52, 0)
+    const dbStart = Date.UTC(2026, 6, 22, 11, 53, 0)
+    const { colors } = renderContext(end)
+    const ov: any = aggregate(
+      {
+        sessions: [makeSession({ id: "s1", title: "Asking which model I am", timeCreated: start, timeUpdated: end })],
+            steps: [specStep({ sessionId: "s1", id: "a1", created: start + 1_000, firstToken: start + 3_000, streamed: start + 5_000, completed: end })],
+        tools: [],
+        compactions: [],
+        shells: [],
+        turns: [specTurn("s1", 0, start, end, { workStart: start + 1_000, workEnd: start + 5_001 })],
+      } as any,
+      { range: { kind: "current", sessionId: "s1" }, filters: { includeSubagents: true } },
+      {
+        now: end + 60_000,
+        database: { sessions: 100, projects: 5, dataStart: dbStart, dataEnd: end, formats: ["v2"], stateRows: 0, liveEvents: 0, cacheAgeMs: 0 },
+      },
+    )
+    ov.tzOffsetMinutes = 0
+    const store = {
+      state: {
+        phase: "ready",
+        overview: ov,
+        overviewKey: "k",
+        overviewReceivedAt: end + 60_000,
+        loading: false,
+        rangeKind: "current",
+        tab: "overview",
+        trendMode: "stacked",
+        groupBy: "providers",
+        detail: null,
+        sessionId: null,
+        sessionTitle: "",
+        customFrom: "",
+        customTo: "",
+        customFromMs: null,
+        customToMs: null,
+        customError: "",
+        customDraftOpen: false,
+        pickerOpen: false,
+        pickerKind: "session",
+        filters: { models: "", providers: "", efforts: "", projects: "", agents: "" },
+        includeSubagents: true,
+        status: null,
+        source: null,
+      },
+      version: () => 2,
+      routedSessionId: () => "s1",
+      overviewMatchesScope: () => true,
+      hasActiveFilters: () => false,
+    }
+    const env = {
+      Theme: { Current: () => ({ id: "test", scheme: "dark" }) },
+      resolveColors: () => colors,
+      closeDialog() {},
+      dialogShowing: () => true,
+    }
+    const view = { Memo: (_key: string, _version: string, build: () => any) => build() }
+    const tree = dashboard.render(view, env, store, { kind: "dialog", width: 1240, directory: "", sessionId: "" })
+    const json = JSON.stringify(tree)
+    expect(json).toContain("Dec 30, 2026 18:48")
+    expect(json).toContain("Dec 30, 2026 18:52")
+    expect(json).not.toContain("Current session · Jul 22, 2026")
+  })
 })

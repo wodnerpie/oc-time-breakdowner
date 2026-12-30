@@ -538,7 +538,7 @@ function shellCard(D) {
             title: "Shell execution",
             stretch: true,
             icon: "terminal",
-            sub: "Commands holding the turn after generation stops",
+            sub: "Shell and bash commands executing during active turns",
             right: ui.row({ key: "rt", align: "center", gap: 6 }, [
                 badge(fmt.pct(n(sh.share)) + " of active", "subtle"),
             ]),
@@ -1373,7 +1373,7 @@ function reliabilityTab(D) {
         },
         [
             methodRow("Active execution time", "Union of turn windows: from a prompt being admitted until the session goes idle (or until its last recorded activity when no idle marker exists). Time between turns — you reading, thinking or away — is never counted."),
-            methodRow("Category attribution", "Every instant inside a turn goes to one category by priority: waiting for first token → model generation → shell → other tools → compaction. Whatever remains (failed waits, post-stream settlement, unclassified gaps) is overhead."),
+            methodRow("Category attribution", "Every instant inside a turn goes to one category by priority: waiting for first token → executing shell → executing other tools → model generation → tool argument streaming → compaction. Whatever remains (failed waits, post-stream settlement, unclassified gaps) is overhead."),
             methodRow("Parallel work", "Parallel tools, and subagent sessions running alongside their parent, are merged on the wall clock so they count once. Raw work sums each interval separately and can exceed wall time."),
             methodRow("Time to first token", "Measured from step dispatch to the first streamed token. Steps stored by older versions without that timestamp are approximated from the first output part and flagged as approximations."),
             methodRow("Tokens & speed", "Generated tokens are output + reasoning tokens. Effective speed divides generated tokens by generation time; the step median is the median of per-step rates."),

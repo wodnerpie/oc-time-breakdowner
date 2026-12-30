@@ -8,10 +8,26 @@
 // (or re-reading SQLite) on every frame. A fresh overview (triggered by live events) re-anchors
 // the snapshot, and the server keeps the same priority rules.
 
-const PRIORITY = ["ttft", "model", "shell", "tools", "compaction"];
+const PRIORITY = ["ttft", "shell", "tools", "model", "compaction"];
 
 function finiteNumber(value, fallback) {
     return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function attributionOrder(tail) {
+    const caps = tail.caps && typeof tail.caps === "object" ? tail.caps : {};
+    const streamCaps = tail.streamCaps && typeof tail.streamCaps === "object" ? tail.streamCaps : null;
+    const order = [
+        ["ttft", caps.ttft],
+        ["shell", caps.shell],
+        ["tools", caps.tools],
+        ["model", caps.model],
+    ];
+    if (streamCaps) {
+        order.push(["shell", streamCaps.shell], ["tools", streamCaps.tools]);
+    }
+    order.push(["compaction", caps.compaction]);
+    return order;
 }
 
 /**
@@ -47,6 +63,7 @@ function liveState(ov, receivedAt, localNow) {
     const inRange = serverNow >= rangeFrom && serverNow < rangeTo;
     const windowCap = Math.max(at, finiteNumber(tail.windowCap, at));
     const glowCaps = tail.glowCaps && typeof tail.glowCaps === "object" ? tail.glowCaps : tail.caps || {};
+    const order = attributionOrder(tail);
 
     // New active-window coverage lies in (at, limit]. A fixed range in the past (rangeTo < at)
     // clamps limit to at, so nothing grows.
@@ -54,12 +71,11 @@ function liveState(ov, receivedAt, localNow) {
     const delta = {};
     let cursor = at;
     if (limit > at) {
-        const caps = tail.caps && typeof tail.caps === "object" ? tail.caps : {};
-        for (const key of PRIORITY) {
-            const cap = Math.max(at, finiteNumber(caps[key], at));
+        for (const [key, rawCap] of order) {
+            const cap = Math.max(at, finiteNumber(rawCap, at));
             const end = Math.min(limit, cap);
             if (end > cursor) {
-                delta[key] = end - cursor;
+                delta[key] = (delta[key] || 0) + (end - cursor);
                 cursor = end;
             }
         }
@@ -70,12 +86,11 @@ function liveState(ov, receivedAt, localNow) {
     const active = [];
     if (inRange && serverNow < windowCap) {
         const activeSet = {};
-        const caps = tail.caps && typeof tail.caps === "object" ? tail.caps : {};
         for (const key of PRIORITY) {
             if (finiteNumber(glowCaps[key], at) > serverNow) activeSet[key] = true;
         }
-        for (const key of PRIORITY) {
-            if (finiteNumber(caps[key], at) > serverNow) {
+        for (const [key, rawCap] of order) {
+            if (finiteNumber(rawCap, at) > serverNow) {
                 activeSet[key] = true;
                 break;
             }

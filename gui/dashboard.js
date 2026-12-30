@@ -492,9 +492,32 @@ function tabsRow(D) {
         },
     });
     if (lay.narrow) return ui.row({ key: "tabs-row", w: "full", align: "center", minW: 0 }, [tabs]);
-    const rangeInfo = ov
-        ? `${ov.range ? ov.range.label : ""} · ${fmt.dateTime(ov.range && ov.range.from ? ov.range.from : ov.coverage.database.dataStart || ov.now)} → ${ov.range && ov.range.to ? fmt.dateTime(ov.range.to) : "now"}`
+    const range = ov && ov.range ? ov.range : null;
+    const isSessionScope = !!(range && (range.kind === "current" || range.kind === "session"));
+    let sessionStart = null;
+    let sessionEnd = null;
+    if (ov && isSessionScope && Array.isArray(ov.sessions)) {
+        for (const row of ov.sessions) {
+            if (typeof row.startedAt === "number" && (sessionStart == null || row.startedAt < sessionStart)) sessionStart = row.startedAt;
+            if (typeof row.updatedAt === "number" && (sessionEnd == null || row.updatedAt > sessionEnd)) sessionEnd = row.updatedAt;
+        }
+    }
+    const isLive = !!(ov && ov.live && ((Array.isArray(ov.live.active) && ov.live.active.length > 0) || ov.live.inFlightSteps > 0 || ov.live.inFlightTools > 0));
+    const fromTs = ov
+        ? range && range.from != null
+            ? range.from
+            : isSessionScope && sessionStart != null
+              ? sessionStart
+              : ov.coverage.database.dataStart || ov.now
+        : null;
+    const toLabel = ov
+        ? range && range.to != null
+            ? fmt.dateTime(range.to)
+            : isSessionScope && !isLive && sessionEnd != null
+              ? fmt.dateTime(sessionEnd)
+              : "now"
         : "";
+    const rangeInfo = ov ? `${range ? range.label : ""} · ${fmt.dateTime(fromTs)} → ${toLabel}` : "";
     return ui.row({ key: "tabs-row", w: "full", align: "center", gap: 12, minW: 0 }, [
         tabs,
         ui.spacer(),

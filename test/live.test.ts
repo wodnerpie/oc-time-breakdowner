@@ -108,6 +108,26 @@ describe("live tail extrapolation", () => {
     expect(later.active).toEqual(["overhead"])
   })
 
+  test("executing shell and tools outrank model, while streaming tool args stay below model", () => {
+    const ov = baseOverview({
+      windowCap: AT + 10_000,
+      caps: { ttft: AT, model: AT + 6_000, shell: AT + 4_000, tools: AT, compaction: AT },
+      streamCaps: { shell: AT, tools: AT + 8_000 },
+      glowCaps: { ttft: AT, model: AT + 6_000, shell: AT + 4_000, tools: AT, compaction: AT },
+    })
+    const early = live.liveState(ov, 10_000, 10_000 + 3_000)
+    expect(early.delta).toEqual({ shell: 3_000 })
+    expect(early.active).toEqual(["shell", "model"])
+
+    const mid = live.liveState(ov, 10_000, 10_000 + 5_000)
+    expect(mid.delta).toEqual({ shell: 4_000, model: 1_000 })
+    expect(mid.active).toEqual(["model"])
+
+    const late = live.liveState(ov, 10_000, 10_000 + 9_000)
+    expect(late.delta).toEqual({ shell: 4_000, model: 2_000, tools: 2_000, overhead: 1_000 })
+    expect(late.active).toEqual(["overhead"])
+  })
+
   test("an attributed streaming tail glows its category even without executing glow caps", () => {
     const ov = baseOverview({
       windowCap: AT + 20_000,

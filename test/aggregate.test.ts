@@ -63,10 +63,10 @@ describe("attribution of a single turn", () => {
     expect(ov.active.turns).toBe(1)
     expect(ov.scope.sessions).toBe(1)
     expect(cat(ov, "ttft").wallMs).toBe(2_000)
-    expect(cat(ov, "model").wallMs).toBe(10_000)
-    // The shell tool starts at 12.5s while the model stream is still open until 13s: attribution
-    // priority keeps that 0.5s overlap with generation, so shell wall time is [13s, 25s) = 12s.
-    expect(cat(ov, "shell").wallMs).toBe(12_000)
+    // The shell tool runs [12.5s, 25s) while the model stream finishes at 13s: executing tools
+    // take priority over model generation so shell keeps its full 12.5s and model gets [3s, 12.5s).
+    expect(cat(ov, "model").wallMs).toBe(9_500)
+    expect(cat(ov, "shell").wallMs).toBe(12_500)
     expect(cat(ov, "tools").wallMs).toBe(4_000)
     expect(cat(ov, "compaction").wallMs).toBe(0)
     expect(cat(ov, "overhead").wallMs).toBe(14_000)
@@ -96,7 +96,7 @@ describe("attribution of a single turn", () => {
 
   test("shell and tool summaries", () => {
     expect(ov.shell.calls).toBe(1)
-    expect(ov.shell.wallMs).toBe(12_000)
+    expect(ov.shell.wallMs).toBe(12_500)
     // Raw execution spans are reported without overlap removal: ran 12.5s -> completed 25s.
     expect(ov.shell.workMs).toBe(12_500)
     expect(ov.shell.summary.median).toBe(12_500)
@@ -145,8 +145,8 @@ describe("attribution of a single turn", () => {
     const bucket = ov.trend.buckets.find((b) => b.from <= T0 && T0 < b.to)
     expect(bucket).toBeDefined()
     expect(bucket!.activeMs).toBe(42_000)
-    expect(bucket!.wall.shell).toBe(12_000)
-    expect(bucket!.wall.model).toBe(10_000)
+    expect(bucket!.wall.shell).toBe(12_500)
+    expect(bucket!.wall.model).toBe(9_500)
     expect(bucket!.steps).toBe(1)
     expect(bucket!.ttftMedianMs).toBe(2_000)
   })
@@ -188,7 +188,7 @@ describe("idle tails and unfinished work", () => {
     ds.turns[0] = specTurn("s1", 0, T0, T0 + 1_000_000, { workStart: T0 + 1_000, workEnd: T0 + 30_000 })
     const ov = runOver(ds, { range: { kind: "all" } })
     expect(ov.active.ms).toBe(30_000 + IDLE_TAIL_GRACE_MS)
-    expect(cat(ov, "model").wallMs).toBe(10_000)
+    expect(cat(ov, "model").wallMs).toBe(9_500)
   })
 
   test("an older idle marker inside the grace window is kept", () => {
@@ -447,7 +447,7 @@ describe("live tail snapshot", () => {
     expect(ov.live.tail.caps.compaction).toBe(NOW - 9_000 + ACTIVE_CAP_MS)
   })
 
-  test("a tool still streaming arguments counts for attribution but does not glow as running", () => {
+  test("a tool still streaming arguments counts for attribution below model and does not glow as running", () => {
     const start = NOW - 30_000
     const step = specStep({ sessionId: "s", id: "s1", created: NOW - 20_000, firstToken: NOW - 18_000, streamed: null, completed: null })
     const ds: Dataset = {
@@ -460,7 +460,105 @@ describe("live tail snapshot", () => {
     }
     const ov = runOver(ds, { range: { kind: "all" } })
     expect(ov.live.active).toEqual(["model"])
-    expect(ov.live.tail.caps.tools).toBe(NOW - 10_000 + ACTIVE_CAP_MS)
+    expect(ov.live.tail.caps.tools).toBe(NOW)
+    expect(ov.live.tail.streamCaps?.tools).toBe(NOW - 10_000 + ACTIVE_CAP_MS)
+  })
+})
+
+describe("tools executing inside a step stream (ACP / parallel dispatch)", () => {
+  test("executing shell and tool calls inside [firstToken, streamed] keep their wall-clock attribution", () => {
+    const s = makeSession({ id: "acp", title: "ACP session", timeCreated: T0, timeUpdated: T0 + 45_000 })
+    // Single assistant step wrapping reasoning, shell, read, websearch, and text (like agy ACP).
+    const step = specStep({
+      sessionId: "acp",
+      id: "a1",
+      created: T0,
+      firstToken: T0 + 2_000,
+      streamed: T0 + 42_000,
+      completed: T0 + 42_002,
+      providerId: "agy",
+      modelId: "gemini-helium",
+      tokens: tokens({ input: 1000, output: 500, reasoning: 200 }),
+    })
+    const shell1 = specTool({
+      sessionId: "acp",
+      messageId: "a1",
+      ordinal: 0,
+      name: "shell",
+      created: T0 + 3_000,
+      ran: T0 + 3_002,
+      completed: T0 + 8_002, // 5_000 ms
+      status: "completed",
+      callId: "c1",
+    })
+    const shell2 = specTool({
+      sessionId: "acp",
+      messageId: "a1",
+      ordinal: 1,
+      name: "shell",
+      created: T0 + 12_000,
+      ran: T0 + 12_002,
+      completed: T0 + 20_002, // 8_000 ms
+      status: "error",
+      callId: "c2",
+    })
+    const websearch = specTool({
+      sessionId: "acp",
+      messageId: "a1",
+      ordinal: 2,
+      name: "websearch",
+      created: T0 + 19_000,
+      ran: T0 + 19_002,
+      completed: T0 + 23_002, // 4_000 ms, overlaps shell2 for 1_000 ms
+      status: "completed",
+      callId: "c3",
+    })
+    const read = specTool({
+      sessionId: "acp",
+      messageId: "a1",
+      ordinal: 3,
+      name: "read",
+      created: T0 + 25_000,
+      ran: T0 + 25_002,
+      completed: T0 + 25_102, // 100 ms
+      status: "completed",
+      callId: "c4",
+    })
+    const turn = specTurn("acp", 0, T0, T0 + 42_010, { workStart: T0, workEnd: T0 + 42_002 })
+    const ov = runOver({ sessions: [s], steps: [step], tools: [shell1, shell2, websearch, read], compactions: [], shells: [], turns: [turn] }, { range: { kind: "current", sessionId: "acp" } })
+
+    expect(ov.active.ms).toBe(42_010)
+    expect(cat(ov, "ttft").wallMs).toBe(2_000)
+    expect(cat(ov, "shell").wallMs).toBe(13_000)
+    expect(cat(ov, "shell").workMs).toBe(13_000)
+    expect(cat(ov, "tools").wallMs).toBe(3_100) // websearch [20_002, 23_002) + read 100 ms
+    expect(cat(ov, "tools").workMs).toBe(4_100)
+    expect(cat(ov, "model").wallMs).toBe(23_900) // 40_000 - 13_000 - 3_100
+    expect(cat(ov, "overhead").wallMs).toBe(10)
+    // Overhead count reflects the actual overhead intervals ([42_000, 42_002) settle + [42_002, 42_010) other), not total steps+tools.
+    expect(cat(ov, "overhead").count).toBe(2)
+    expect(ov.shell.wallMs).toBe(13_000)
+    expect(ov.tools.wallMs).toBe(3_100)
+    expect(ov.notes.some((n) => /before the stream ended|while streaming|interleaved/i.test(n))).toBe(true)
+    const sum = ov.categories.reduce((a, c) => a + c.wallMs, 0)
+    expect(sum).toBe(42_010)
+  })
+
+  test("shell.open counts only open shell calls, not other open tools", () => {
+    const start = NOW - 30_000
+    const step = specStep({ sessionId: "open-mix", id: "a1", created: NOW - 20_000, firstToken: NOW - 18_000 })
+    const read = specTool({ sessionId: "open-mix", messageId: "a1", name: "read", created: NOW - 5_000, ran: NOW - 5_000, status: "running" })
+    const ds: Dataset = {
+      sessions: [makeSession({ id: "open-mix", timeCreated: start, timeUpdated: NOW - 5_000 })],
+      steps: [step],
+      tools: [read],
+      compactions: [],
+      shells: [],
+      turns: [specTurn("open-mix", 0, start, null, { endSource: "open", trigger: "user" })],
+    }
+    const ov = runOver(ds, { range: { kind: "all" } })
+    expect(ov.coverage.toolOpen).toBe(1)
+    expect(ov.shell.open).toBe(0)
   })
 })
 

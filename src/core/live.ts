@@ -288,10 +288,14 @@ export function computeLiveState(
 
   // ---- Open item accumulation -------------------------------------------------------------------
   const caps: Record<LiveCategory, number> = { ttft: now, model: now, shell: now, tools: now, compaction: now }
+  const streamCaps = { shell: now, tools: now }
   const glowCaps: Record<LiveCategory, number> = { ttft: now, model: now, shell: now, tools: now, compaction: now }
   let windowCap = now
   const noteCap = (category: LiveCategory, cap: number) => {
     if (cap > caps[category]) caps[category] = cap
+  }
+  const noteStreamCap = (category: "shell" | "tools", cap: number) => {
+    if (cap > streamCaps[category]) streamCaps[category] = cap
   }
   const noteGlow = (category: LiveCategory, cap: number) => {
     if (cap > glowCaps[category]) glowCaps[category] = cap
@@ -476,9 +480,14 @@ export function computeLiveState(
     if (!allowWindow) return
     const cap = openCap(opts.ran ?? opts.created ?? ctx?.created ?? start)
     noteWindow(cap)
-    const category: LiveCategory = SHELL_TOOL_NAMES.has(opts.name) ? "shell" : "tools"
-    noteCap(category, cap)
-    if (opts.ran != null || opts.status === "running") noteGlow(category, cap)
+    const category: "shell" | "tools" = SHELL_TOOL_NAMES.has(opts.name) ? "shell" : "tools"
+    const executing = opts.ran != null || (opts.status !== "streaming" && opts.status !== "pending")
+    if (executing) {
+      noteCap(category, cap)
+      noteGlow(category, cap)
+    } else {
+      noteStreamCap(category, cap)
+    }
   }
   for (const tool of db.openTools) {
     const key = tool.callId ? `${tool.messageId}|${tool.callId}` : `db:${tool.sessionId}|${tool.id}`
@@ -627,8 +636,17 @@ export function computeLiveState(
     for (const category of LIVE_CATEGORY_ORDER) {
       if (glowCaps[category] > now) activeSet.add(category)
     }
-    for (const category of LIVE_CATEGORY_ORDER) {
-      if (caps[category] > now) {
+    const capOrder: Array<[LiveCategory, number]> = [
+      ["ttft", caps.ttft],
+      ["shell", caps.shell],
+      ["tools", caps.tools],
+      ["model", caps.model],
+      ["shell", streamCaps.shell],
+      ["tools", streamCaps.tools],
+      ["compaction", caps.compaction],
+    ]
+    for (const [category, cap] of capOrder) {
+      if (cap > now) {
         activeSet.add(category)
         break
       }
@@ -642,6 +660,7 @@ export function computeLiveState(
     at: now,
     windowCap,
     caps,
+    streamCaps,
     glowCaps,
     rolling,
     rangeFrom: rolling ? null : rangeFrom,

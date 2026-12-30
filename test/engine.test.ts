@@ -138,7 +138,7 @@ describe("engine + cache + RPC over a synthetic OpenCode database", () => {
     expect(ov.active.ms).toBe(42_000)
     expect(ov.active.steps).toBe(1)
     const byKey = Object.fromEntries(ov.categories.map((c) => [c.key, c.wallMs]))
-    expect(byKey).toEqual({ ttft: 2_000, model: 10_000, shell: 12_000, tools: 4_000, compaction: 0, overhead: 14_000 })
+    expect(byKey).toEqual({ ttft: 2_000, model: 9_500, shell: 12_500, tools: 4_000, compaction: 0, overhead: 14_000 })
     expect(ov.ttft.effective.median).toBe(2_000)
     expect(ov.generation.speed).toBe(12)
     expect(ov.scope.sessions).toBe(1)

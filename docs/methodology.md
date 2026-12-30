@@ -77,10 +77,11 @@ Every instant inside the active windows is assigned to **one** category, by prio
 | Priority | Category | Intervals | Notes |
 | --- | --- | --- | --- |
 | 1 | **Waiting for first token** (`ttft`) | `[step.created, firstToken]` (clipped by `streamed`/`completed`); an unsettled, non-failed step with no first token yet extends to `now` while recent, and a session executing without a step yet runs a pending wait from execution start or the previous step's end | Effective first token (recorded or approximated). |
-| 2 | **Model generation** (`model`) | `[firstToken, firstToken + generationMs]`; an unsettled step after its first token but before `streamed` extends to `now` while recent | `generationMs = streamed - firstToken` (measured) or `completed - firstToken` (approximated). Includes reasoning and tool-argument tokens. |
-| 3 | **Shell execution** (`shell`) | shell/batch tool calls: `[ran ?? created, completed]`; shell messages: `[created, completed]` | Background shell messages count as `shell (background)`. |
-| 4 | **Other tools** (`tools`) | non-shell, non-delegated tool calls: `[ran ?? created, completed]` | `subagent`/`task` calls follow the delegation rules below. |
-| 5 | **Context compaction** (`compaction`) | `[created, completed]` (or `created → now` while running and recent) | |
+| 2 | **Shell execution** (`shell`, executing) | shell/bash tool calls once executing (`ran != null` or settled): `[ran ?? created, completed]`; shell messages: `[created, completed]` | Background shell messages count as `shell (background)`. Outranks model generation so ACP/multi-turn and parallel tool executions are never hidden inside `[firstToken, streamed]`. |
+| 3 | **Other tools** (`tools`, executing) | non-shell, non-delegated tool calls once executing (`ran != null` or settled): `[ran ?? created, completed]` | `subagent`/`task` calls follow the delegation rules below. |
+| 4 | **Model generation** (`model`) | `[firstToken, firstToken + generationMs]`; an unsettled step after its first token but before `streamed` extends to `now` while recent | `generationMs = streamed - firstToken` (measured) or `completed - firstToken` (approximated). Includes reasoning, tool-argument tokens, and (for multi-turn ACP steps) any unseparated inter-tool waits. |
+| 5 | **Tool argument streaming** (`shell`/`tools`, streaming) | unsettled `streaming`/`pending` tool calls with `ran == null` | Attributed below model generation so streaming tool arguments never steal time from generation. |
+| 6 | **Context compaction** (`compaction`) | `[created, completed]` (or `created → now` while running and recent) | |
 | — | **Other overhead** (`overhead`) | everything left in the active windows | Classified into failed waits, post-stream settlement/dispatch and unclassified gaps. |
 
 **Formulas**
@@ -145,11 +146,11 @@ One session: prompt at `0 s`, step dispatched at `1 s`, first token at `3 s`, st
 
 - Active window: `[0, 42 s)` → **42 s**.
 - TTFT: `[1, 3)` → **2 s** (measured).
-- Model generation: `[3, 13)` → **10 s**.
-- Shell: `[12.5, 25)` overlaps generation until `13 s`; the overlap goes to model, so shell wall = `[13, 25)` → **12 s** (raw work `workMs = 12.5 s`).
+- Shell: `[12.5, 25)` → **12.5 s** (raw work `workMs = 12.5 s`). Executing tools outrank generation so tool execution during a stream (parallel dispatch or ACP multi-turn steps) keeps its wall time.
+- Model generation: `[3, 13)` minus `[12.5, 13)` → **9.5 s** (raw `generationMs = 10 s`).
 - Other tools: `[26, 30)` → **4 s**.
 - Overhead remainder: `[0, 1) + [25, 26) + [30, 42)` → **14 s** — the `[13, 20)` post-stream settlement is inside the shell interval and already attributed to shell.
-- Check: `2 + 10 + 12 + 4 + 14 = 42 s`.
+- Check: `2 + 9.5 + 12.5 + 4 + 14 = 42 s`.
 - Effective speed: `(100 + 20) tokens / 10 s = 12 tok/s`.
 
 The unit tests in `test/aggregate.test.ts` encode this example and its variants (parallel tools, overlapping sessions, subagents, filtered views, idle tails, open work).

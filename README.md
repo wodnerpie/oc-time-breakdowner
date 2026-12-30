@@ -112,7 +112,7 @@ Your OpenCode data is untouched — the plugin never modified it.
 
 - **Turns.** A turn starts at a user prompt (or a synthetic/compact/shell trigger) and ends at OpenCode's `idle` marker. Idle tails far past the last activity are capped (120 s grace). Data that predates idle markers falls back to activity gaps (> 1.5 s break tolerance).
 - **Active execution time** is the union of turn windows clipped to the range. Overlapping sessions, parallel tools and concurrent subagents merge on the wall clock.
-- **Categories** attribute every instant inside the active windows by priority: *waiting for first token → model generation → shell → other tools → compaction*; what remains is **overhead** (failed waits, post-stream settlement, unclassified gaps).
+- **Categories** attribute every instant inside the active windows by priority: *waiting for first token → executing shell → executing other tools → model generation → tool argument streaming → compaction*; what remains is **overhead** (failed waits, post-stream settlement, unclassified gaps).
 - **Raw work** sums every interval separately and may exceed wall time (that is real parallelism, shown as `workMs`). `share` always refers to wall time.
 - **TTFT** is measured from step dispatch to the recorded first token (`time.firstToken`). Steps stored by older versions without that timestamp are approximated from the first observable output part and flagged (`~`, coverage bars, notes).
 - **Generation** is first token → final streamed token; generated tokens are output + reasoning tokens; effective speed = generated tokens ÷ generation time.

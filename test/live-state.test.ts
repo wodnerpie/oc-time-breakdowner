@@ -197,8 +197,8 @@ describe("computeLiveState (dataset snapshot + collector events)", () => {
       sessionId: "s1",
       created: NOW - 5_000,
       firstToken: NOW - 4_000,
-      streamed: NOW - 1_000,
-      completed: NOW - 500,
+      streamed: (NOW - 1_000) as number | null,
+      completed: (NOW - 500) as number | null,
       failed: false,
       agent: "build",
       providerId: "prov",
@@ -217,21 +217,32 @@ describe("computeLiveState (dataset snapshot + collector events)", () => {
       completed: null as number | null,
     }
     const snap = (): CollectorLiveSnapshot => ({ sessions: [], steps: [step], tools: [tool], shells: [], compactions: [] })
-    // While the step (now completed) no longer has live caps, a streaming bash part counts as tools/shell
-    // wall-clock attribution (winner) even before it is called.
+    // While the step (now completed) no longer has live caps, a streaming bash part sits in
+    // streamCaps (below model) so it still wins over nothing/overhead without stealing from model.
     const streaming = computeLiveState(db, snap(), ALL, NOW)
     expect(streaming.inFlightTools).toBe(1)
-    expect(streaming.tail.caps.shell).toBe(NOW - 600 + ACTIVE_CAP_MS)
+    expect(streaming.tail.caps.shell).toBe(NOW)
+    expect(streaming.tail.streamCaps?.shell).toBe(NOW - 600 + ACTIVE_CAP_MS)
     expect(streaming.active).toEqual(["shell"])
 
     tool.ran = NOW - 200
     tool.status = "running"
     const running = computeLiveState(db, snap(), ALL, NOW)
     expect(running.active).toEqual(["shell"])
+    expect(running.tail.caps.shell).toBe(NOW - 200 + ACTIVE_CAP_MS)
     expect(running.tail.glowCaps.shell).toBe(NOW - 200 + ACTIVE_CAP_MS)
+
+    // Even while the step is still streaming (e.g. ACP shell command), the executing shell glows ahead of model.
+    step.streamed = null
+    step.completed = null
+    const duringStep = computeLiveState(db, snap(), ALL, NOW)
+    expect(duringStep.active).toEqual(["shell", "model"])
+    expect(duringStep.tail.caps.shell).toBe(NOW - 200 + ACTIVE_CAP_MS)
 
     tool.completed = NOW
     tool.status = "completed"
+    step.streamed = NOW - 1_000
+    step.completed = NOW - 500
     const finished = computeLiveState(db, snap(), ALL, NOW)
     expect(finished.active).toEqual([])
     expect(finished.inFlightTools).toBe(0)
